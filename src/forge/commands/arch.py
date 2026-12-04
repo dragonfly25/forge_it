@@ -1,10 +1,12 @@
-"""`forge arch validate <milestone> [--force]` (ADR 0019) and `forge arch split <milestone>`
-(ADR 0020). Offline: no GitHub; ``split`` runs one ``git check-ignore``.
+"""`forge arch validate <milestone> [--force]` (ADR 0019), `forge arch split <milestone>`
+(ADR 0020) and `forge arch drift status [milestone]`. No GitHub: ``validate`` is offline,
+``split`` runs one ``git check-ignore`` and ``drift status`` fetches the default branch.
 
-The validation itself is :func:`forge.core.architecture.validate_architecture` and the
-grouping :func:`forge.core.architecture.split_architecture`; this module loads the inputs
-(config, zones, profile), applies the ``models.min_tier_for.architecture`` check (validate
-only) and renders the result.
+The validation itself is :func:`forge.core.architecture.validate_architecture`, the
+grouping :func:`forge.core.architecture.split_architecture` and the architecture drift
+:func:`forge.core.arch_drift.architecture_drift`; this module loads the inputs (config,
+zones, profile), applies the ``models.min_tier_for.architecture`` check (validate only) and
+renders the result.
 """
 
 from __future__ import annotations
@@ -22,6 +24,12 @@ from forge.commands._context import AppContext, find_repo_root, load_context
 from forge.commands._output import GlobalOptions, get_options, run_command
 from forge.commands.plan import in_ci, plain_console
 from forge.core.adapters import is_ignored
+from forge.core.arch_drift import (
+    architecture_drift,
+    architecture_milestones,
+    require_architecture_file,
+    resolve_default_ref,
+)
 from forge.core.architecture import (
     ARCH_WRITER,
     ARCHITECTURE_ROLE,
@@ -37,7 +45,15 @@ from forge.core.subagents import rendered_subagent_path, subagent_availability
 from forge.core.zones import load_zones
 
 arch_app = typer.Typer(
-    help="Validate and split milestone architectures (ADR 0019, ADR 0020).", no_args_is_help=True
+    help="Validate and split milestone architectures (ADR 0019, ADR 0020) and show their "
+    "architecture drift.",
+    no_args_is_help=True,
+)
+
+drift_app = typer.Typer(
+    help="Architecture drift: code changed under a milestone architecture since it was "
+    "written (not the task zone drift of the radar).",
+    no_args_is_help=True,
 )
 
 
@@ -173,6 +189,54 @@ arch_app.command(
 )(split)
 
 
+def drift_status(
+    ctx: typer.Context,
+    milestone: Annotated[
+        str | None,
+        typer.Argument(help="Milestone id, e.g. M2. Default: every docs/architecture/M<n>.md."),
+    ] = None,
+) -> None:
+    """Show which milestone architectures have architecture drift (read-only, no GitHub)."""
+    opts = get_options(ctx)
+
+    def run() -> Result:
+        root = find_repo_root(opts)
+        if not (root / CONFIG_PATH).is_file():
+            raise PreconditionError(
+                f"{CONFIG_PATH.as_posix()} not found in {root}",
+                hint="run `forge init` to create it",
+            )
+        app = load_context(opts)
+        problem = _claims.version_problem(app.config)
+        zones = load_zones(app.root)
+        if milestone is not None:
+            require_architecture_file(app.root, milestone)
+        warnings: list[str] = []
+        default = resolve_default_ref(app.git, app.config.project.default_branch, warnings)
+        names = [milestone] if milestone is not None else architecture_milestones(app.root)
+        drifts = [architecture_drift(app.git, app.root, zones, m, default.sha) for m in names]
+        result = Result(
+            data={
+                "ref": default.ref,
+                "sha": default.sha,
+                "milestones": [d.to_data() for d in drifts],
+                "stale": [d.milestone for d in drifts if d.stale],
+            }
+        )
+        if problem is not None:
+            result.warn(problem, _claims.VERSION_HINT)
+        for warning in warnings:
+            result.warn(warning)
+        if not names:
+            result.info(
+                "no architecture files in docs/architecture/: nothing to check",
+                "run `/forge-architect <M>` to write one",
+            )
+        return result
+
+    run_command(opts, run, lambda result: render_drift(result.data))
+
+
 # --------------------------------------------------------------------------- rendering
 
 
@@ -287,4 +351,61 @@ def render_split(data: dict[str, Any], *, width: int | None = None) -> str:
         state = "available" if subagent["available"] else "not available"
         line.append(f"  {subagent['name']} {state}: {subagent['reason']}")
         console.print(line)
+    return buffer.getvalue()
+
+
+_DRIFT_SHOWN_FILES = 3
+"""Changed files shown per component in the human view of ``forge arch drift status``."""
+
+
+def _drift_files(component: dict[str, Any]) -> str:
+    files = list(component.get("files", []))
+    shown = files[:_DRIFT_SHOWN_FILES]
+    text = ", ".join(shown)
+    more = int(component.get("files_total", len(files))) - len(shown)
+    if more > 0:
+        text += f" +{more} more"
+    return text
+
+
+def render_drift(data: dict[str, Any], *, width: int | None = None) -> str:
+    """Human view of the ``forge arch drift status`` data.
+
+    Ids, paths and problems come from users, so nothing is read as rich markup.
+    """
+    buffer = io.StringIO()
+    console = plain_console(buffer, width)
+    head = Text("Architecture drift", style="bold")
+    head.append(f"  against {data['ref']} {str(data['sha'])[:7]}")
+    console.print(head)
+    milestones: list[dict[str, Any]] = data.get("milestones", [])
+    if not milestones:
+        console.print(Text("  no architecture files", style="dim"))
+    for entry in milestones:
+        console.print()
+        line = Text(entry["milestone"], style="bold")
+        line.append(f"  {entry['file']}")
+        if entry.get("status"):
+            line.append(f"  status {entry['status']}")
+        baseline = entry.get("baseline")
+        if baseline:
+            line.append(f"  baseline {str(baseline['sha'])[:7]} {baseline.get('date') or ''}")
+        console.print(line)
+        if entry.get("problem"):
+            console.print(Text(f"  {entry['problem']}", style="yellow"))
+        elif not entry.get("stale"):
+            console.print(Text("  up to date", style="green"))
+        else:
+            console.print(Text(f"  {entry['commits']} commit(s) changed its components"))
+            for component in entry.get("components", []):
+                row = Text(f"  {component['id']}  {component['commits']} commit(s)")
+                files = _drift_files(component)
+                if files:
+                    row.append(f"  {files}", style="dim")
+                console.print(row)
+    stale: list[str] = data.get("stale", [])
+    if stale:
+        console.print()
+        for name in stale:
+            console.print(Text(f"-> /forge-architect {name} --update", style="bold"))
     return buffer.getvalue()

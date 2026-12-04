@@ -290,6 +290,11 @@ app.add_typer(plan_app, name="plan")
 arch_cmd.arch_app.command("validate", help="Validate a milestone architecture offline (ADR 0019).")(
     arch_cmd.validate
 )
+arch_cmd.drift_app.command(
+    "status",
+    help="Show architecture drift: commits under a milestone's components since it changed.",
+)(arch_cmd.drift_status)
+arch_cmd.arch_app.add_typer(arch_cmd.drift_app, name="drift")
 app.add_typer(arch_cmd.arch_app, name="arch")
 app.command("init", help="Scaffold Forge project files from templates (§5.2).")(init_cmd.init)
 adapters_cmd.adapters_app.command(

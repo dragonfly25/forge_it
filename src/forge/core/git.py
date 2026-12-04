@@ -599,6 +599,31 @@ class Git:
         """Return the committer date of ``ref`` as a timezone-aware datetime."""
         return datetime.fromisoformat(self._out("log", "-1", "--format=%cI", ref, "--"))
 
+    def last_commit_for_path(self, rev: str, path: str) -> CommitInfo | None:
+        """Return the most recent commit reachable from ``rev`` that changed ``path``.
+
+        ``path`` is repository-relative and taken literally (no glob or pathspec magic),
+        whatever the working directory. Git's default history simplification applies: a merge
+        commit is returned only when it changed ``path`` versus every parent, so with merged
+        branches the answer is the commit that actually edited the file. Returns ``None`` when
+        no commit reachable from ``rev`` touched ``path``. An unknown ``rev`` raises
+        :class:`GitError`.
+        """
+        out = self.run(
+            "-c",
+            "log.showSignature=false",
+            "log",
+            "-1",
+            f"--format={_COMMIT_FORMAT}%x1e",
+            rev,
+            "--",
+            f":(top,literal){path}",
+        ).stdout
+        record = out.split(_RECORD_SEP, 1)[0].lstrip("\n")
+        if not record:
+            return None
+        return _commit_from_fields(record.split(_FIELD_SEP, _COMMIT_FIELDS - 1))
+
     def read_file(self, rev: str, path: str) -> bytes | None:
         """Return the content of ``path`` (repository-relative) in commit ``rev``.
 
