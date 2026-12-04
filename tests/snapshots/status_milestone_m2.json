@@ -248,7 +248,8 @@
         "author": "lead",
         "url": "https://github.com/acme/shop/issues/14",
         "task": "M1-T12",
-        "forge_task": true
+        "forge_task": true,
+        "milestone": "M1"
       }
     ]
   },

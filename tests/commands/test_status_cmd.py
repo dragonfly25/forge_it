@@ -489,12 +489,49 @@ def test_human_output_lead_section(full: Path, monkeypatch: pytest.MonkeyPatch) 
     assert out.index("Health") < out.index("Lead  alice · 4 to do")
     lead = out[out.index("Lead  alice") :]
     assert "1. 1 task(s) blocked by a conflict: #8 M1-T08" in lead
-    assert "2. 1 proposal(s) waiting: #14" in lead
-    assert "-> /forge-plan <milestone> --update" in lead
-    assert "4. M1 is 10% done (1/10): time to plan M3" in lead
+    assert "2. 1 proposal(s) waiting for M1: #14\n" in lead  # M1 has no roadmap lead
+    assert "-> /forge-plan M1 --update" in lead
+    assert "4. M1 is 10% done (1/10): time to plan M3 (lead: carol)\n" in lead
     assert "-> /forge-plan M3" in lead
     assert lead.index("4. M1 is 10%") < lead.index("-> /forge-plan M3")
     assert max(len(line) for line in lead.splitlines()) <= 80
+
+
+def test_human_output_lead_owner_only_when_another_lead(full: Path) -> None:
+    write_lead_files(full, roadmap=ROADMAP.replace("title: Core", "title: Core\n    lead: ALICE"))
+    result = runner.invoke(app, ["--repo", str(full), "status"])
+    assert result.exit_code == 0, result.output
+    lead = result.stdout[result.stdout.index("Lead  alice") :]
+    # the caller's own item (case-insensitive) and an item without owner: no suffix
+    assert "2. 1 proposal(s) waiting for M1: #14\n" in lead
+    assert "1. 1 task(s) blocked by a conflict: #8 M1-T08; decide who resolves each\n" in lead
+    assert "(lead: ALICE)" not in lead and "(lead: alice)" not in lead
+    # another lead's item
+    assert "time to plan M3 (lead: carol)\n" in lead
+    # JSON keeps the owner as data, without the suffix
+    _, env = status_json(full)
+    items = env["data"]["lead"]["items"]
+    assert [i["owner"] for i in items] == [None, "ALICE", "carol", "carol"]
+    assert all("(lead:" not in i["summary"] for i in items)
+
+
+def test_me_does_not_load_team_or_roadmap(full: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_lead_files(full, team="members: [\n", roadmap="milestones: 3\n")
+    _, env = status_json(full)
+    warnings = warnings_of(env)
+    assert any(w.startswith("team.yml not used:") for w in warnings)
+    assert any(w.startswith("plans/roadmap.yml not used:") for w in warnings)
+    code, env = status_json(full, "--me")
+    assert code == 0 and env["ok"] is True
+    assert not any("team.yml" in w or "roadmap.yml" in w for w in warnings_of(env))
+
+    def never(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("loaded with --me")
+
+    monkeypatch.setattr(_claims, "try_load_team", never)
+    monkeypatch.setattr(_claims, "try_load_roadmap", never)
+    code, env = status_json(full, "--me")
+    assert code == 0 and env["data"]["lead"] is None
 
 
 def test_human_output_lead_with_nothing_waiting(

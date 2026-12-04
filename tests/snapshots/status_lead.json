@@ -419,7 +419,8 @@
         "author": "lead",
         "url": "https://github.com/acme/shop/issues/14",
         "task": "M1-T12",
-        "forge_task": true
+        "forge_task": true,
+        "milestone": "M1"
       }
     ]
   },
@@ -446,17 +447,6 @@
         }
       },
       {
-        "kind": "release",
-        "milestone": "M5",
-        "owner": null,
-        "summary": "M5 has every task closed (1/1): release it",
-        "command": "/forge-release M5",
-        "details": {
-          "done": 1,
-          "total": 1
-        }
-      },
-      {
         "kind": "architecture_pr",
         "milestone": "M4",
         "owner": "dan",
@@ -471,10 +461,10 @@
       },
       {
         "kind": "proposals",
-        "milestone": null,
-        "owner": null,
-        "summary": "1 proposal(s) waiting: #14",
-        "command": "/forge-plan <milestone> --update",
+        "milestone": "M1",
+        "owner": "alice",
+        "summary": "1 proposal(s) waiting for M1: #14",
+        "command": "/forge-plan M1 --update",
         "details": {
           "count": 1,
           "issues": [
@@ -485,6 +475,17 @@
               "url": "https://github.com/acme/shop/issues/14"
             }
           ]
+        }
+      },
+      {
+        "kind": "release",
+        "milestone": "M5",
+        "owner": null,
+        "summary": "M5 has every task closed (1/1): release it",
+        "command": "/forge-release M5",
+        "details": {
+          "done": 1,
+          "total": 1
         }
       },
       {

@@ -690,7 +690,8 @@ class IssueProblem:
 
 @dataclass(frozen=True)
 class Proposal:
-    """An open issue labeled ``status:proposed``. ``task`` is its task id when it has one."""
+    """An open issue labeled ``status:proposed``. ``task`` is its task id when it has one;
+    ``milestone`` is the issue's GitHub milestone title (``None`` without one)."""
 
     issue: int
     title: str
@@ -698,6 +699,7 @@ class Proposal:
     url: str
     task: str | None
     forge_task: bool
+    milestone: str | None
 
     def to_data(self) -> dict[str, Any]:
         """JSON form."""
@@ -708,6 +710,7 @@ class Proposal:
             "url": self.url,
             "task": self.task,
             "forge_task": self.forge_task,
+            "milestone": self.milestone,
         }
 
 
@@ -1471,15 +1474,14 @@ def _lead(run: _Run, proposals: tuple[Proposal, ...]) -> LeadSection | None:
     ctx = run.ctx
     if not is_lead_login(run.login, ctx.team, ctx.roadmap):
         return None
-    with_tasks = {task_milestone(r) for r in run.gh.records}
-    with_tasks.update(i.milestone for i in run.gh.issues if i.milestone is not None)
     inputs = LeadInputs(
         login=run.login,
         team=ctx.team,
         roadmap=ctx.roadmap,
         config=ctx.config,
         progress=_progress(run),
-        milestones_with_tasks=with_tasks,
+        planned_milestones=_planned_milestones(run),
+        open_task_milestones=_open_task_milestones(run.gh.issues),
         open_milestones=run.gh.open_milestones,
         pulls=run.gh.pulls,
         proposals=proposals,
@@ -1490,6 +1492,34 @@ def _lead(run: _Run, proposals: tuple[Proposal, ...]) -> LeadSection | None:
         default_sha=run.default_sha,
     )
     return build_lead_section(inputs, run.warnings)
+
+
+def _planned_milestones(run: _Run) -> set[str]:
+    """Milestones with a ``forge:task`` issue (valid block or not) that is neither dropped
+    (closed as not planned) nor labeled ``status:proposed``.
+
+    An issue's milestone is its GitHub milestone, else the id prefix of its block.
+    """
+    meta_milestone = {r.issue.number: r.meta.milestone for r in run.gh.records}
+    planned: set[str] = set()
+    for issue in run.gh.issues:
+        if issue.state == "closed" and _closed_status(issue) == DROPPED:
+            continue
+        if has_label(issue.labels, Status.PROPOSED.label):
+            continue
+        milestone = issue.milestone or meta_milestone.get(issue.number)
+        if milestone:
+            planned.add(milestone)
+    return planned
+
+
+def _open_task_milestones(issues: Iterable[Issue]) -> set[str]:
+    """GitHub milestones with an open ``forge:task`` issue, valid block or not.
+
+    Mirrors the open-tasks check of :func:`forge.core.release.run_release`, which lists open
+    ``forge:task`` issues by GitHub milestone and refuses to release while there is one.
+    """
+    return {i.milestone for i in issues if i.state == "open" and i.milestone is not None}
 
 
 def _proposals(github: GitHubClient) -> tuple[Proposal, ...]:
@@ -1509,6 +1539,7 @@ def _proposals(github: GitHubClient) -> tuple[Proposal, ...]:
                 url=issue.url,
                 task=None if meta is None else meta.id,
                 forge_task=has_label(issue.labels, FORGE_TASK_LABEL),
+                milestone=issue.milestone,
             )
         )
     return tuple(proposals)

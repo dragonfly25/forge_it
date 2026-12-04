@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 
 from forge.cli import app
 from forge.commands import _context
-from forge.commands.arch import render_drift
+from forge.commands.arch import DRIFT_FOOTER, render_drift
 from forge.core.config import ForgeConfig
 from forge.core.git import Git
 from forge.core.github import GitHubClient
@@ -346,8 +346,142 @@ def test_text_output(project: Project) -> None:
     assert "  api-server  1 commit(s)  src/api/f0.py, src/api/f1.py, src/api/f2.py +2 more" in out
     assert "M3  docs/architecture/M3.md" in out
     assert "  up to date" in out
+    # No milestone requested: one footer, no per-milestone hint.
+    assert "->" not in out
+    assert " ".join(out.split()).endswith(DRIFT_FOOTER)
+    assert out.count("Commits are expected") == 1
+    assert "/forge-architect M2" not in out and "/forge-architect M3" not in out
+
+
+def test_text_output_requested_stale_draft(project: Project) -> None:
+    with_architectures(project, "M2")
+    project.commit({"src/api/a.py": "a\n"}, "feat: a")
+    result = invoke(project.root, "arch", "drift", "status", "M2")
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert out.rstrip().endswith("-> /forge-architect M2")
+    assert "--update" not in out
+    assert "Commits are expected" not in out
+
+
+def test_text_output_requested_stale_ready(project: Project) -> None:
+    project.commit(
+        {
+            "docs/architecture/M2.md": arch("M2").replace("status: draft", "status: ready"),
+            "docs/architecture/overview.md": OVERVIEW,
+        },
+        "arch: M2",
+    )
+    project.commit({"src/web/w.ts": "w\n"}, "feat: w")
+    result = invoke(project.root, "arch", "drift", "status", "M2")
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert "status ready" in out
     assert out.rstrip().endswith("-> /forge-architect M2 --update")
-    assert "/forge-architect M3" not in out
+    assert "Commits are expected" not in out
+
+
+def test_text_output_requested_up_to_date(project: Project) -> None:
+    with_architectures(project, "M2", "M3")
+    project.commit({"src/api/a.py": "a\n"}, "feat: a")  # M2 is stale, M3 is not requested
+    project.commit({"docs/architecture/M3.md": arch("M3") + "\nUpdated.\n"}, "arch: M3 update")
+    result = invoke(project.root, "arch", "drift", "status", "M3")
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert "  up to date" in out
+    assert "->" not in out and "Commits are expected" not in out
+
+
+def test_text_output_nothing_stale(project: Project) -> None:
+    with_architectures(project, "M2")
+    result = invoke(project.root, "arch", "drift", "status")
+    assert result.exit_code == 0, result.output
+    assert "  up to date" in result.stdout
+    assert "->" not in result.stdout and "Commits are expected" not in result.stdout
+
+
+def test_render_drift_hints() -> None:
+    def entry(name: str, status: str, stale: bool) -> dict[str, Any]:
+        return {
+            "milestone": name,
+            "file": f"docs/architecture/{name}.md",
+            "status": status,
+            "baseline": {"sha": "b" * 40, "date": "2026-01-01T00:00:00Z"},
+            "stale": stale,
+            "commits": 1 if stale else 0,
+            "components": [],
+            "problem": None,
+        }
+
+    both = {
+        "ref": "origin/main",
+        "sha": "a" * 40,
+        "milestones": [entry("M1", "ready", True), entry("M2", "draft", True)],
+        "stale": ["M1", "M2"],
+    }
+    text = render_drift(both, width=300)
+    assert text.rstrip().endswith(DRIFT_FOOTER)
+    assert "->" not in text
+    ready = {**both, "milestones": [entry("M1", "ready", True)], "stale": ["M1"]}
+    assert (
+        render_drift(ready, requested="M1", width=300)
+        .rstrip()
+        .endswith("-> /forge-architect M1 --update")
+    )
+    draft = {**both, "milestones": [entry("M2", "draft", True)], "stale": ["M2"]}
+    text = render_drift(draft, requested="M2", width=300)
+    assert text.rstrip().endswith("-> /forge-architect M2")
+    assert DRIFT_FOOTER not in text
+    fresh = {**both, "milestones": [entry("M2", "ready", False)], "stale": []}
+    for requested in (None, "M2"):
+        text = render_drift(fresh, requested=requested, width=300)
+        assert "->" not in text and DRIFT_FOOTER not in text
+
+
+def test_trunk_default_branch(git_world: GitWorld, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_context, "github_factory", _no_github)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    lead = git_world.clone("lead")
+    lead.checkout("trunk", create_from="main")
+    files = {
+        ".forge/config.yml": CONFIG.replace("default_branch: main", "default_branch: trunk"),
+        ".forge/zones.yml": ZONES,
+        "docs/architecture/M2.md": arch("M2"),
+        "docs/architecture/overview.md": OVERVIEW,
+    }
+    for rel, content in files.items():
+        target = lead.cwd / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    lead.add(list(files))
+    baseline = lead.commit("arch: M2")
+    git_world.push(lead, "trunk")
+    code, env = envelope(lead.cwd)
+    assert code == 0, env
+    assert env["data"]["ref"] == "origin/trunk"
+    assert env["data"]["sha"] == baseline
+    assert env["data"]["stale"] == []
+    assert env["data"]["milestones"][0]["baseline"]["sha"] == baseline
+
+    # Commits on main are not on the default branch: no drift.
+    other = git_world.clone("bob")
+    git_world.commit_file(other, "src/api/main_only.py", "m\n", "feat: on main")
+    git_world.push(other, "main")
+    code, env = envelope(lead.cwd)
+    assert code == 0 and env["data"]["stale"] == []
+
+    # A commit pushed to trunk by someone else is drift.
+    other.run("fetch", "--quiet", "origin", "trunk")
+    other.checkout("trunk", create_from="origin/trunk")
+    pushed = git_world.commit_file(other, "src/web/w.ts", "w\n", "feat: web")
+    git_world.push(other, "trunk")
+    code, env = envelope(lead.cwd)
+    assert code == 0
+    assert env["data"]["ref"] == "origin/trunk" and env["data"]["sha"] == pushed
+    assert env["data"]["stale"] == ["M2"]
+    [m2] = env["data"]["milestones"]
+    assert [c["id"] for c in m2["components"]] == ["web-app"]
+    assert m2["commits"] == 1
 
 
 def test_text_output_without_architecture(project: Project) -> None:

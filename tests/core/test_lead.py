@@ -19,7 +19,7 @@ from forge.core.github import PullRequest
 from forge.core.lead import (
     ARCH_PR_RE,
     KINDS,
-    PROPOSALS_COMMAND,
+    PLAN_PR_RE,
     LeadInputs,
     LeadSection,
     MilestoneProgress,
@@ -148,8 +148,12 @@ def pull(number: int, title: str, *, draft: bool = False, state: str = "open") -
     )
 
 
-def proposal(issue: int, title: str = "Idea", task: str | None = None) -> Proposal:
-    return Proposal(issue, title, "bob", f"https://x/issues/{issue}", task, task is not None)
+def proposal(
+    issue: int, title: str = "Idea", task: str | None = None, milestone: str | None = None
+) -> Proposal:
+    return Proposal(
+        issue, title, "bob", f"https://x/issues/{issue}", task, task is not None, milestone
+    )
 
 
 def conflict(issue: int, task_id: str) -> TaskRef:
@@ -198,7 +202,8 @@ def inputs(repo: Repo, **overrides: Any) -> LeadInputs:
         roadmap=None,
         config=make_config(),
         progress={},
-        milestones_with_tasks=set(),
+        planned_milestones=set(),
+        open_task_milestones=set(),
         open_milestones=set(),
         pulls=(),
         proposals=(),
@@ -230,7 +235,8 @@ def item(section: LeadSection, kind: str) -> dict[str, Any]:
 CHAIN: dict[str, Any] = {
     "roadmap": make_roadmap(("M1", "anna", []), ("M2", "carol", ["specs/m2/pay.md"])),
     "progress": {"M1": MilestoneProgress(15, 20)},
-    "milestones_with_tasks": {"M1"},
+    "planned_milestones": {"M1"},
+    "open_task_milestones": {"M1"},
     "open_milestones": {"M1"},
 }
 
@@ -305,7 +311,13 @@ def test_release_while_the_github_milestone_is_open(repo: Repo) -> None:
         "M2": MilestoneProgress(3, 3),
         "M3": MilestoneProgress(2, 3),
     }
-    section = build(repo, roadmap=roadmap, progress=progress, open_milestones={"M1", "M3"})
+    section = build(
+        repo,
+        roadmap=roadmap,
+        progress=progress,
+        planned_milestones=set(progress),
+        open_milestones={"M1", "M3"},
+    )
     assert kinds(section) == ["release"]  # M2 is closed on GitHub, M3 is not done
     assert item(section, "release") == {
         "kind": "release",
@@ -315,6 +327,14 @@ def test_release_while_the_github_milestone_is_open(repo: Repo) -> None:
         "command": "/forge-release M1",
         "details": {"done": 20, "total": 20},
     }
+
+
+def test_release_waits_for_every_open_task_issue(repo: Repo) -> None:
+    progress = {"M1": MilestoneProgress(20, 20)}
+    blocked = build(repo, progress=progress, open_milestones={"M1"}, open_task_milestones={"M1"})
+    assert blocked.items == ()  # `forge release M1` would refuse: an open forge:task issue
+    other = build(repo, progress=progress, open_milestones={"M1"}, open_task_milestones={"M2"})
+    assert kinds(other) == ["release"]
 
 
 def test_release_without_roadmap_has_no_owner(repo: Repo) -> None:
@@ -328,7 +348,7 @@ def test_last_roadmap_milestone_done_gives_release_only(repo: Repo) -> None:
         repo,
         roadmap=roadmap,
         progress={"M1": MilestoneProgress(4, 4), "M2": MilestoneProgress(5, 5)},
-        milestones_with_tasks={"M1", "M2"},
+        planned_milestones={"M1", "M2"},
         open_milestones={"M2"},
     )
     assert kinds(section) == ["release"]
@@ -346,7 +366,9 @@ def test_architecture_pr_items(repo: Repo) -> None:
         pull(33, "arch: M22x"),
         pull(34, "arch: M5", state="closed"),
     )
-    section = build(repo, pulls=pulls, roadmap=make_roadmap(("M3", "dan", [])))
+    section = build(
+        repo, pulls=pulls, roadmap=make_roadmap(("M3", "dan", [])), planned_milestones={"M3"}
+    )
     assert kinds(section) == ["architecture_pr", "architecture_pr"]
     first, second = (i.to_data() for i in section.items)
     assert first == {
@@ -376,14 +398,29 @@ def test_arch_pr_title_pattern() -> None:
 # --------------------------------------------------------------------------- proposals
 
 
-def test_proposals_is_one_item(repo: Repo) -> None:
-    section = build(repo, proposals=(proposal(40, task="M1-T12"), proposal(41)))
-    assert item(section, "proposals") == {
+def test_proposals_are_grouped_per_milestone_with_a_runnable_command(repo: Repo) -> None:
+    proposals = (
+        proposal(40, task="M1-T12", milestone="M1"),
+        proposal(42),
+        proposal(43, milestone="M10"),
+        proposal(41, milestone="M1"),
+        proposal(44, milestone="M2"),
+    )
+    roadmap = make_roadmap(("M1", "carol", []), ("M2", None, []))
+    section = build(repo, proposals=proposals, roadmap=roadmap, planned_milestones={"M1", "M2"})
+    got = [i.to_data() for i in section.items]
+    assert [(i["kind"], i["milestone"], i["owner"], i["command"]) for i in got] == [
+        ("proposals", "M1", "carol", "/forge-plan M1 --update"),
+        ("proposals", "M2", None, "/forge-plan M2 --update"),  # natural order: M2 before M10
+        ("proposals", "M10", None, "/forge-plan M10 --update"),
+        ("proposals", None, None, None),
+    ]
+    assert got[0] == {
         "kind": "proposals",
-        "milestone": None,
-        "owner": None,
-        "summary": "2 proposal(s) waiting: #40, #41",
-        "command": PROPOSALS_COMMAND,
+        "milestone": "M1",
+        "owner": "carol",
+        "summary": "2 proposal(s) waiting for M1: #40, #41",
+        "command": "/forge-plan M1 --update",
         "details": {
             "count": 2,
             "issues": [
@@ -392,7 +429,76 @@ def test_proposals_is_one_item(repo: Repo) -> None:
             ],
         },
     }
-    assert PROPOSALS_COMMAND == "/forge-plan <milestone> --update"
+    assert got[3]["summary"] == "1 proposal(s) waiting with no milestone: #42"
+    assert got[3]["details"]["count"] == 1
+    assert all(i["command"] is None or "<" not in i["command"] for i in got)
+
+
+# --------------------------------------------------------------------------- plan PR
+
+
+def test_plan_pr_items(repo: Repo) -> None:
+    pulls = (
+        pull(34, "plan: roadmap"),
+        pull(33, "plan: M2", draft=True),
+        pull(35, "feat: plan: M3"),
+        pull(36, "plan: M3x"),
+        pull(37, "plan: M4", state="closed"),
+    )
+    section = build(repo, pulls=pulls, roadmap=make_roadmap(("M2", "carol", [])))
+    assert kinds(section) == ["plan_pr", "plan_pr"]
+    first, second = (i.to_data() for i in section.items)
+    assert first == {
+        "kind": "plan_pr",
+        "milestone": "M2",
+        "owner": "carol",
+        "summary": "PR #33 `plan: M2` is open (draft): review and merge it",
+        "command": None,
+        "details": {
+            "pr": 33,
+            "title": "plan: M2",
+            "url": "https://github.com/acme/shop/pull/33",
+            "draft": True,
+        },
+    }
+    assert second["summary"] == "PR #34 `plan: roadmap` is open: review and merge it"
+    assert (second["milestone"], second["owner"], second["command"]) == (None, None, None)
+    assert second["details"]["draft"] is False
+
+
+def test_plan_pr_title_pattern() -> None:
+    assert PLAN_PR_RE.match("plan: M2")
+    assert PLAN_PR_RE.match("plan:M12 payments")
+    assert PLAN_PR_RE.match("plan: roadmap")
+    assert not PLAN_PR_RE.match("plan: M2a")
+    assert not PLAN_PR_RE.match("plan: roadmaps")
+    assert not PLAN_PR_RE.match("docs: plan: M2")
+
+
+def test_open_plan_pr_suppresses_the_whole_chain(repo: Repo) -> None:
+    repo.write({"specs/m2/pay.md": SPEC_DRAFT})
+    config = make_config(architecture="required")
+    assert kinds(build(repo, config=config, **CHAIN)) == [
+        "spec_not_ready",
+        "architecture_missing",
+        "plan_next",
+    ]
+    section = build(repo, config=config, pulls=(pull(33, "plan: M2"),), **CHAIN)
+    assert kinds(section) == ["plan_pr"]
+    assert item(section, "plan_pr")["owner"] == "carol"
+    # with an arch PR too, both PRs are listed and still nothing of the chain
+    both = build(repo, config=config, pulls=(pull(33, "plan: M2"), pull(31, "arch: M2")), **CHAIN)
+    assert kinds(both) == ["architecture_pr", "plan_pr"]
+    # a plan PR for another milestone, or for the roadmap, does not suppress M2's chain
+    for title in ("plan: M3", "plan: roadmap"):
+        other = build(repo, config=config, pulls=(pull(40, title),), **CHAIN)
+        assert kinds(other) == ["plan_pr", "spec_not_ready", "architecture_missing", "plan_next"]
+
+
+def test_open_plan_pr_suppresses_the_first_milestone_chain(repo: Repo) -> None:
+    roadmap = make_roadmap(("M1", "anna", []))
+    section = build(repo, roadmap=roadmap, pulls=(pull(9, "plan: M1"),))
+    assert kinds(section) == ["plan_pr"]
 
 
 # --------------------------------------------------------------------------- next milestone
@@ -446,7 +552,7 @@ def test_progress_percent_is_floored(repo: Repo) -> None:
 
 
 def test_next_milestone_with_tasks_gives_no_chain(repo: Repo) -> None:
-    section = build(repo, **{**CHAIN, "milestones_with_tasks": {"M1", "M2"}})
+    section = build(repo, **{**CHAIN, "planned_milestones": {"M1", "M2"}})
     assert section.items == ()
 
 
@@ -459,12 +565,105 @@ def test_no_roadmap_no_chain_but_other_items(repo: Repo) -> None:
         proposals=(proposal(9),),
         conflicts=(conflict(4, "M1-T01"),),
     )
-    assert kinds(section) == ["escalations", "release", "architecture_pr", "proposals"]
+    assert kinds(section) == ["escalations", "architecture_pr", "proposals", "release"]
 
 
 def test_milestone_without_counted_tasks_gives_no_chain(repo: Repo) -> None:
     section = build(repo, **{**CHAIN, "progress": {"M1": MilestoneProgress(0, 0)}})
     assert section.items == ()
+
+
+def test_previous_milestone_below_the_threshold_gives_no_chain(repo: Repo) -> None:
+    repo.write({"specs/m2/pay.md": SPEC_DRAFT})
+    section = build(
+        repo,
+        config=make_config(architecture="required"),
+        **{**CHAIN, "progress": {"M1": MilestoneProgress(1, 20)}},
+    )
+    assert section.items == ()
+
+
+FRESH = make_roadmap(("M1", "carol", ["specs/m1/core.md"]), ("M2", "dan", []))
+"""A fresh project: roadmap merged, nothing planned."""
+
+
+def test_first_milestone_of_a_fresh_project_optional_architecture(repo: Repo) -> None:
+    repo.write({"specs/m1/core.md": SPEC_READY})
+    section = build(repo, roadmap=FRESH)
+    assert kinds(section) == ["plan_next"]  # optional architecture: missing is fine
+    assert item(section, "plan_next") == {
+        "kind": "plan_next",
+        "milestone": "M1",
+        "owner": "carol",
+        "summary": "M1 is the first milestone: time to plan it",
+        "command": "/forge-plan M1",
+        "details": {"after": None, "done": None, "total": None, "progress": None},
+    }
+
+
+def test_first_milestone_of_a_fresh_project_required_architecture(repo: Repo) -> None:
+    config = make_config(architecture="required")
+    # no spec file yet, no architecture
+    section = build(repo, roadmap=FRESH, config=config)
+    assert [(i.kind, i.milestone, i.command) for i in section.items] == [
+        ("spec_not_ready", "M1", None),
+        ("architecture_missing", "M1", "/forge-architect M1"),
+        ("plan_next", "M1", "/forge-plan M1"),
+    ]
+    assert item(section, "spec_not_ready")["summary"] == (
+        "M1 specs are not ready: specs/m1/core.md (missing)"
+    )
+    # a draft spec and a draft architecture
+    repo.write(
+        {
+            "specs/m1/core.md": SPEC_DRAFT,
+            "docs/architecture/M1.md": arch("draft").replace("milestone: M2", "milestone: M1"),
+        }
+    )
+    section = build(repo, roadmap=FRESH, config=config)
+    assert kinds(section) == ["spec_not_ready", "architecture_draft", "plan_next"]
+    assert item(section, "spec_not_ready")["summary"] == (
+        "M1 specs are not ready: specs/m1/core.md (draft)"
+    )
+    # ready spec: only the architecture and the plan remain
+    repo.write({"specs/m1/core.md": SPEC_READY})
+    assert kinds(build(repo, roadmap=FRESH, config=config)) == [
+        "architecture_draft",
+        "plan_next",
+    ]
+
+
+def test_first_milestone_planned_moves_the_chain_on(repo: Repo) -> None:
+    section = build(repo, roadmap=FRESH, planned_milestones={"M1"})
+    assert section.items == ()  # M1 has no counted progress yet
+    section = build(
+        repo,
+        roadmap=FRESH,
+        planned_milestones={"M1"},
+        progress={"M1": MilestoneProgress(7, 10)},
+    )
+    assert item(section, "plan_next")["summary"] == "M1 is 70% done (7/10): time to plan M2"
+
+
+def test_skipped_milestone_gives_no_chain(repo: Repo) -> None:
+    roadmap = make_roadmap(("M1", "anna", []), ("M2", "carol", []), ("M3", "dan", []))
+    section = build(
+        repo,
+        roadmap=roadmap,
+        planned_milestones={"M1", "M3"},
+        progress={"M1": MilestoneProgress(10, 10), "M3": MilestoneProgress(9, 10)},
+    )
+    assert "plan_next" not in kinds(section)
+    assert section.items == ()
+    # the first milestone skipped too
+    section = build(repo, roadmap=roadmap, planned_milestones={"M2"})
+    assert section.items == ()
+
+
+def test_at_most_one_chain(repo: Repo) -> None:
+    roadmap = make_roadmap(("M1", None, []), ("M2", None, []), ("M3", None, []))
+    section = build(repo, roadmap=roadmap)
+    assert [(i.kind, i.milestone) for i in section.items] == [("plan_next", "M1")]
 
 
 # --------------------------------------------------------------------------- specs
@@ -641,31 +840,44 @@ def test_item_order_and_owners(repo: Repo) -> None:
     roadmap = make_roadmap(
         ("M1", "anna", []),
         ("M2", "carol", ["specs/m2/pay.md"]),
-        ("M3", None, ["specs/m3/x.md"]),
-        ("M4", "dan", []),
+        ("M3", "dan", []),
     )
     repo.write({"specs/m2/pay.md": SPEC_DRAFT})
     section = build(
         repo,
         config=make_config(architecture="required"),
         roadmap=roadmap,
-        progress={"M1": MilestoneProgress(10, 10), "M3": MilestoneProgress(8, 10)},
-        milestones_with_tasks={"M1", "M3"},
-        open_milestones={"M1", "M3"},
-        pulls=(pull(50, "arch: M4"),),
-        proposals=(proposal(60),),
+        progress={"M1": MilestoneProgress(10, 10)},
+        planned_milestones={"M1"},
+        open_milestones={"M1"},
+        pulls=(pull(50, "arch: M3"), pull(51, "plan: roadmap")),
+        proposals=(proposal(60, milestone="M1"), proposal(61)),
         conflicts=(conflict(70, "M1-T02"),),
     )
     got = [(i.kind, i.milestone, i.owner) for i in section.items]
     assert got == [
         ("escalations", None, None),
-        ("release", "M1", "anna"),
-        ("architecture_pr", "M4", "dan"),
+        ("architecture_pr", "M3", "dan"),
+        ("plan_pr", None, None),
+        # proposals come before release: they usually target the milestone to release
+        ("proposals", "M1", "anna"),
         ("proposals", None, None),
+        ("release", "M1", "anna"),
         ("spec_not_ready", "M2", "carol"),
         ("architecture_missing", "M2", "carol"),
         ("plan_next", "M2", "carol"),
-        # M4: no spec listed, its architecture PR is open
-        ("plan_next", "M4", "dan"),
     ]
     assert all(i.kind in KINDS for i in section.items)
+    assert list(KINDS) == [
+        "escalations",
+        "architecture_pr",
+        "plan_pr",
+        "proposals",
+        "release",
+        "spec_not_ready",
+        "architecture_missing",
+        "architecture_invalid",
+        "architecture_draft",
+        "architecture_drift",
+        "plan_next",
+    ]

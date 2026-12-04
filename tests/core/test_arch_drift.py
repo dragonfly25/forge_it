@@ -306,6 +306,96 @@ def test_merge_commits_excluded(lead: Lead) -> None:
     assert comps["api-server"].commits == 1 and comps["web-app"].commits == 1
 
 
+def _merge_architecture_branch(lead: Lead, *, sync_main_first: bool) -> tuple[str, str]:
+    """Merge-commit workflow: ``arch`` branches from main, main moves on, ``arch`` is merged.
+
+    Two commits land on main in a component zone while the ``arch`` branch is open. With
+    ``sync_main_first`` the ``arch`` branch merges main into itself before being merged.
+    Returns ``(edit_sha, merge_sha)``.
+    """
+    git = lead.git
+    fork = lead.commit({OVERVIEW_FILE: OVERVIEW}, "docs: overview")
+    git.checkout("arch", create_from=fork)
+    edit = lead.commit({ARCH_FILE: ARCH}, "arch: M2", push=False)
+    git.checkout("main")
+    lead.commit({"src/api/a.py": "a\n"}, "feat: a")
+    lead.commit({"src/web/w.ts": "w\n"}, "feat: w")
+    if sync_main_first:
+        git.checkout("arch")
+        git.run("merge", "--no-ff", "--no-edit", "main")
+        git.checkout("main")
+    git.run("merge", "--no-ff", "--no-edit", "arch")
+    lead.world.push(git, "main")
+    merge = git.rev_parse("HEAD")
+    assert merge is not None
+    return edit, merge
+
+
+@pytest.mark.parametrize("sync_main_first", [False, True])
+def test_merge_commit_workflow_resets_baseline(lead: Lead, sync_main_first: bool) -> None:
+    _edit, merge = _merge_architecture_branch(lead, sync_main_first=sync_main_first)
+    drift = lead.drift()
+    assert drift.problem is None
+    assert drift.baseline_sha == merge
+    assert drift.commits == 0 and drift.components == ()
+    assert drift.stale is False
+
+
+def test_merge_commit_workflow_counts_later_merged_commits(lead: Lead) -> None:
+    _edit, merge = _merge_architecture_branch(lead, sync_main_first=False)
+    git = lead.git
+    git.checkout("task", create_from=merge)
+    lead.commit({"src/api/later.py": "l\n"}, "feat: later", push=False)
+    git.checkout("main")
+    git.run("merge", "--no-ff", "--no-edit", "task")
+    lead.world.push(git, "main")
+    drift = lead.drift()
+    assert drift.baseline_sha == merge
+    assert drift.stale is True
+    assert drift.commits == 1
+    comp = by_id(drift)["api-server"]
+    assert comp.commits == 1 and comp.files == ("src/api/later.py",)
+
+
+def test_merge_commit_workflow_counts_branch_forked_before_baseline(lead: Lead) -> None:
+    # A task branch forked before the architecture merge and merged after it: its commits
+    # entered the default branch after the baseline, so they are drift.
+    fork = lead.commit({OVERVIEW_FILE: OVERVIEW}, "docs: overview")
+    git = lead.git
+    git.checkout("task", create_from=fork)
+    lead.commit({"src/web/early.ts": "e\n"}, "feat: early", push=False)
+    git.checkout("arch", create_from=fork)
+    lead.commit({ARCH_FILE: ARCH}, "arch: M2", push=False)
+    git.checkout("main")
+    git.run("merge", "--no-ff", "--no-edit", "arch")
+    lead.world.push(git, "main")
+    assert not lead.drift().stale
+    git.run("merge", "--no-ff", "--no-edit", "task")
+    lead.world.push(git, "main")
+    drift = lead.drift()
+    assert drift.commits == 1
+    assert [c.id for c in drift.components] == ["web-app"]
+
+
+def test_crlf_architecture_file(lead: Lead) -> None:
+    crlf = ARCH.replace("\n", "\r\n")
+    target = lead.root / ARCH_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(crlf.encode())
+    (lead.root / OVERVIEW_FILE).write_bytes(OVERVIEW.replace("\n", "\r\n").encode())
+    lead.git.add([ARCH_FILE, OVERVIEW_FILE])
+    sha = lead.git.commit("arch: M2 (CRLF)")
+    lead.world.push(lead.git, "main")
+    assert target.read_bytes().count(b"\r\n") > 0  # still CRLF in the working tree
+    drift = lead.drift()
+    assert drift.problem is None and drift.status == "ready"
+    assert drift.baseline_sha == sha and not drift.stale
+    lead.commit({"src/api/a.py": "a\n", "src/db/s.sql": "s\n"}, "feat: a")
+    drift = lead.drift()
+    assert drift.stale is True and drift.commits == 1
+    assert [c.id for c in drift.components] == ["api-server", "db-layer"]
+
+
 def test_components_without_considered_zones(lead: Lead) -> None:
     text = (
         ARCH.replace("zones: [api, contracts, ghost]", "zones: [contracts, ghost]")
@@ -400,6 +490,20 @@ def test_resolve_default_ref_fetches(git_world: GitWorld) -> None:
     warnings: list[str] = []
     ref = resolve_default_ref(alice, "main", warnings)
     assert (ref.ref, ref.sha, ref.fetched) == ("origin/main", pushed, True)
+    assert warnings == []
+
+
+def test_resolve_default_ref_non_main_default_branch(git_world: GitWorld) -> None:
+    bob = git_world.clone("bob")
+    bob.checkout("trunk", create_from="main")
+    pushed = git_world.commit_file(bob, "src/api/a.py", "a\n", "feat: a")
+    git_world.push(bob, "trunk")
+    git_world.commit_file(bob, "src/web/w.ts", "w\n", "feat: not pushed")
+    alice = git_world.clone("alice")
+    alice.run("update-ref", "-d", "refs/remotes/origin/trunk")  # only the fetch can bring it
+    warnings: list[str] = []
+    ref = resolve_default_ref(alice, "trunk", warnings)
+    assert (ref.ref, ref.sha, ref.fetched) == ("origin/trunk", pushed, True)
     assert warnings == []
 
 

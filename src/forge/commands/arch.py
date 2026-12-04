@@ -234,7 +234,7 @@ def drift_status(
             )
         return result
 
-    run_command(opts, run, lambda result: render_drift(result.data))
+    run_command(opts, run, lambda result: render_drift(result.data, requested=milestone))
 
 
 # --------------------------------------------------------------------------- rendering
@@ -357,6 +357,12 @@ def render_split(data: dict[str, Any], *, width: int | None = None) -> str:
 _DRIFT_SHOWN_FILES = 3
 """Changed files shown per component in the human view of ``forge arch drift status``."""
 
+DRIFT_FOOTER = (
+    "Commits are expected under a milestone that is being built. For a milestone that is "
+    "not planned yet, re-check its design with /forge-architect <M> --update."
+)
+"""Footer of ``forge arch drift status`` (no milestone requested) when something is stale."""
+
 
 def _drift_files(component: dict[str, Any]) -> str:
     files = list(component.get("files", []))
@@ -368,8 +374,16 @@ def _drift_files(component: dict[str, Any]) -> str:
     return text
 
 
-def render_drift(data: dict[str, Any], *, width: int | None = None) -> str:
+def render_drift(
+    data: dict[str, Any], *, requested: str | None = None, width: int | None = None
+) -> str:
     """Human view of the ``forge arch drift status`` data.
+
+    ``requested`` is the milestone named on the command line, if any. When it is stale, a
+    hint follows: ``-> /forge-architect <M> --update`` for a ``ready`` architecture,
+    ``-> /forge-architect <M>`` otherwise (a ``draft``). Without ``requested`` no
+    per-milestone hint is printed (the milestone being built is always stale); when any
+    milestone is stale, :data:`DRIFT_FOOTER` is printed once instead.
 
     Ids, paths and problems come from users, so nothing is read as rich markup.
     """
@@ -404,8 +418,16 @@ def render_drift(data: dict[str, Any], *, width: int | None = None) -> str:
                     row.append(f"  {files}", style="dim")
                 console.print(row)
     stale: list[str] = data.get("stale", [])
-    if stale:
-        console.print()
-        for name in stale:
-            console.print(Text(f"-> /forge-architect {name} --update", style="bold"))
+    if not stale:
+        return buffer.getvalue()
+    console.print()
+    if requested is not None:
+        if requested in stale:
+            status = next(
+                (m.get("status") for m in milestones if m.get("milestone") == requested), None
+            )
+            suffix = " --update" if status == "ready" else ""
+            console.print(Text(f"-> /forge-architect {requested}{suffix}", style="bold"))
+    else:
+        console.print(Text(DRIFT_FOOTER))
     return buffer.getvalue()

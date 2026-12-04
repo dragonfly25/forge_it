@@ -21,9 +21,16 @@ Rules (for one milestone ``<M>``):
   contract zone: interface files in contract zones are protected by plan validation and sync
   escalation, so they are deliberately not architecture drift. Zone names not defined in
   ``.forge/zones.yml`` are ignored.
-* The **baseline** is the last commit reachable from the default branch that changed
-  ``<M>.md``; the commits examined are ``<baseline>..<default>``, merges excluded (with
-  squash merges, one commit is one pull request).
+* The **baseline** is the commit through which the last change to ``<M>.md`` entered the
+  default branch: the most recent commit on the default branch's *first-parent* line that
+  changed ``<M>.md`` compared with its first parent (``git log -1 --first-parent``). With
+  squash or rebase merges that is the commit that edited the file; with merge commits it is
+  the merge commit of the architecture pull request, not the edit on its branch, so commits
+  that landed on the default branch while that pull request was open are not drift.
+* The commits examined are ``<baseline>..<default>``: every commit reachable from the
+  default branch but not from the baseline, including the commits that later merge commits
+  bring in; merge commits themselves are excluded (with squash merges, one commit is one
+  pull request).
 
 The architecture files are read from the working tree, like the rest of Forge. Content
 problems never raise: they become :attr:`ArchitectureDrift.problem`.
@@ -97,8 +104,9 @@ class ArchitectureDrift:
     """Architecture drift of ``docs/architecture/<milestone>.md``.
 
     ``status`` is the frontmatter status, ``None`` when the file could not be read.
-    ``baseline_sha`` and ``baseline_date`` describe the last commit on the default branch that
-    changed the file. ``commits`` counts the distinct commits that touched at least one
+    ``baseline_sha`` and ``baseline_date`` describe the commit through which the last change
+    to the file entered the default branch (on its first-parent line: the merge commit with
+    merge-commit workflows). ``commits`` counts the distinct commits that touched at least one
     component; ``components`` lists only components with commits, sorted by id. ``problem``
     says why architecture drift could not be computed (then nothing is stale).
     """
@@ -293,7 +301,9 @@ def architecture_drift(
 ) -> ArchitectureDrift:
     """Compute the architecture drift of ``docs/architecture/<milestone>.md`` (read-only).
 
-    ``default_sha`` is the default-branch commit to compare with (already fetched). Content
+    ``default_sha`` is the default-branch commit to compare with (already fetched). The
+    baseline is found on the first-parent line of ``default_sha`` (see the module docstring)
+    and the commits examined are ``<baseline>..<default_sha>``, merge commits excluded. Content
     problems never raise: an unreadable ``<milestone>.md`` or ``overview.md`` gives a
     :attr:`~ArchitectureDrift.problem` (``status`` is ``None`` when ``<milestone>.md`` itself
     could not be read), and so does a file never committed on the default branch
@@ -310,7 +320,7 @@ def architecture_drift(
     except ConfigError as exc:
         return _drift_of(milestone, file, status, problem=exc.message)
 
-    baseline = git.last_commit_for_path(default_sha, file)
+    baseline = git.last_commit_for_path(default_sha, file, first_parent=True)
     if baseline is None:
         return _drift_of(milestone, file, status, problem=NOT_COMMITTED)
 

@@ -599,21 +599,31 @@ class Git:
         """Return the committer date of ``ref`` as a timezone-aware datetime."""
         return datetime.fromisoformat(self._out("log", "-1", "--format=%cI", ref, "--"))
 
-    def last_commit_for_path(self, rev: str, path: str) -> CommitInfo | None:
+    def last_commit_for_path(
+        self, rev: str, path: str, *, first_parent: bool = False
+    ) -> CommitInfo | None:
         """Return the most recent commit reachable from ``rev`` that changed ``path``.
 
         ``path`` is repository-relative and taken literally (no glob or pathspec magic),
-        whatever the working directory. Git's default history simplification applies: a merge
-        commit is returned only when it changed ``path`` versus every parent, so with merged
-        branches the answer is the commit that actually edited the file. Returns ``None`` when
-        no commit reachable from ``rev`` touched ``path``. An unknown ``rev`` raises
+        whatever the working directory. By default git's history simplification applies: a
+        merge commit is returned only when it changed ``path`` versus every parent, so with
+        merged branches the answer is the commit that actually edited the file, possibly on a
+        side branch.
+
+        With ``first_parent`` (``git log --first-parent``) only the first-parent line of
+        ``rev`` is walked and each commit is compared with its first parent: the answer is the
+        commit through which the change *entered* that line, i.e. the merge commit when the
+        edit came from a branch merged with a merge commit, or the edit itself when it was
+        committed, squash-merged or rebased onto the line.
+
+        Returns ``None`` when no such commit touched ``path``. An unknown ``rev`` raises
         :class:`GitError`.
         """
+        args = ["-c", "log.showSignature=false", "log", "-1"]
+        if first_parent:
+            args.append("--first-parent")
         out = self.run(
-            "-c",
-            "log.showSignature=false",
-            "log",
-            "-1",
+            *args,
             f"--format={_COMMIT_FORMAT}%x1e",
             rev,
             "--",

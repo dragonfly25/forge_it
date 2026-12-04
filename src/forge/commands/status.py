@@ -72,8 +72,10 @@ def status(
         notes: list[str] = []
         profile, agent = _claims.load_optional_profile(opts, notes)
         zones = _claims.try_load_zones(app, notes)
-        team = _claims.try_load_team(app, notes)
-        roadmap = _claims.try_load_roadmap(app, notes)
+        # Team and roadmap only decide whether the caller is a lead and feed the Lead
+        # section, which --me never shows: skip them so a broken file warns for nothing.
+        team = None if me else _claims.try_load_team(app, notes)
+        roadmap = None if me else _claims.try_load_roadmap(app, notes)
         report = build_status(
             StatusContext(
                 config=app.config,
@@ -535,13 +537,18 @@ def _render_health(console: Console, health: dict[str, Any] | None, now: datetim
 
 
 def _render_lead(console: Console, lead: dict[str, Any] | None, now: datetime) -> None:
-    """The chores waiting for the lead, numbered in do-order, each with its command."""
+    """The chores waiting for the lead, numbered in do-order, each with its command.
+
+    An item owned by another lead (its milestone's roadmap ``lead``) says so after the
+    summary: with several leads it is the only way to tell whose chore it is.
+    """
     if lead is None:
         _heading(console, "Lead")
         _none(console)
         return
     items: list[dict[str, Any]] = lead["items"]
-    _heading(console, "Lead", Text(f"{lead['login']} · {len(items)} to do", style="dim"))
+    login: str = lead["login"]
+    _heading(console, "Lead", Text(f"{login} · {len(items)} to do", style="dim"))
     if not items:
         _check(console, True, "nothing is waiting for you")
         return
@@ -550,6 +557,9 @@ def _render_lead(console: Console, lead: dict[str, Any] | None, now: datetime) -
         number = f"{index}.".rjust(width + 1)
         line = Text(f"  {number} ")
         line.append(item["summary"])
+        owner = item.get("owner")
+        if owner and owner.casefold() != login.casefold():
+            line.append(f" (lead: {owner})", style="dim")
         console.print(line)
         command = item.get("command")
         if command:
