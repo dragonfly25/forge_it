@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 runner = CliRunner()
 
 CONFIG = """\
-forge_version: ">=0.2,<0.3"
+forge_version: ">=0.3,<0.4"
 project:
   name: shop
   default_branch: main
@@ -323,7 +323,7 @@ def test_missing_zones_exit_1(project: Project) -> None:
 
 
 def test_version_mismatch_warns(project: Project) -> None:
-    text = CONFIG.replace('">=0.2,<0.3"', '">=99"')
+    text = CONFIG.replace('">=0.3,<0.4"', '">=99"')
     (project.root / ".forge" / "config.yml").write_text(text)
     code, env = envelope(project.root)
     assert code == 0
