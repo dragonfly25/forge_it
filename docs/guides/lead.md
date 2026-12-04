@@ -17,7 +17,7 @@ Every command below runs in your agent as `/forge-<name>` in Claude Code or `$fo
 | 7. Build | developers run `/forge-next` | merged task PRs |
 | 8. Release | `/forge-release M1` | release PR, tag, GitHub release |
 
-**Day to day**, run `/forge-status` and read its Lead section, top to bottom. It lists what is waiting for you (escalations, a milestone to release, an `arch:` PR to review, proposals, and the next milestone to prepare) with the command to run for each. Only leads see it. [A day as a lead](lead-day.md) walks through it with simple use cases.
+**Day to day**, run `/forge-status` and read its Lead section, top to bottom. It lists what is waiting for you (escalations, `arch:` and `plan:` PRs to review, proposals, a milestone to release, and the next milestone to prepare) with the command to run when there is one. Only leads see it. [A day as a lead](lead-day.md) walks through it with simple use cases.
 
 ## 1. Set up the project
 
@@ -55,7 +55,7 @@ models:
 
 `forge init` writes `required`. See section 4 for what `required` and `optional` mean, and what existing projects get.
 
-`next_milestone_threshold` is the share of a milestone's tasks that must be done before the Lead section of `forge status` tells you to prepare the next milestone. A missing key means `0.7`. The key needs Forge 0.3.0 or newer: Forge rejects config keys it does not know, so a project that writes it raises `forge_version` (for example `">=0.3,<0.4"`). See [ADR 0024](../decisions/0024-lead-view-and-architecture-drift.md).
+`next_milestone_threshold` is the share of a milestone's tasks that must be done before the Lead section of `forge status` tells you to prepare the next milestone. A missing key means `0.7`. The key is understood by Forge 0.3.0 and newer: Forge rejects config keys it does not know, so raise `forge_version` (for example `">=0.3,<0.4"`) in the same PR that adds the key. See [ADR 0024](../decisions/0024-lead-view-and-architecture-drift.md).
 
 ## 2. Specs
 
@@ -69,7 +69,7 @@ Write the whole project description in one Markdown file. Then run `/forge-plan 
 
 The agent asks questions, proposes milestones as demoable vertical slices, splits the document into one spec per milestone and opens the PR `plan: roadmap`. The roadmap is `plans/roadmap.yml`. Review it like code and merge it.
 
-Plan milestone N+1 in detail when milestone N is about 70% done (`planning.next_milestone_threshold`). The Lead section of `forge status` tells you when, and lists what is missing first: specs, architecture, plan.
+Plan milestone N+1 in detail when milestone N is about 70% done (`planning.next_milestone_threshold`). The Lead section of `forge status` tells you when, and lists what is missing first: specs, architecture, plan. For the first milestone of the roadmap it does so as soon as the roadmap is merged.
 
 ## 4. Milestone architecture
 
@@ -167,11 +167,13 @@ For each file it lists the components that had commits on the default branch sin
 - **Components**: those declared in `<M>.md`, plus the producers and consumers of its interfaces (resolved through `overview.md`).
 - **Files that count**: a path in one of the component's zones and in no contract zone. Contract zones are already guarded by plan validation and sync escalation.
 - **Commits**: merge commits are excluded, so with squash merges one commit is one PR.
-- **Baseline**: the last commit on the default branch that changed `<M>.md`. Merging any change to the file resets it. A file not yet on the default branch (an open `arch:` PR) is reported as not committed, not as stale.
+- **Baseline**: the commit through which the last change to `<M>.md` entered the default branch (first-parent history): the squash commit, or the merge commit of the `arch:` PR with merge commits. So merging the `arch:` PR resets it in both workflows. A file not yet on the default branch (an open `arch:` PR) is reported as not committed, not as stale.
 
 It needs no GitHub. It fetches the default branch; offline, it warns and uses your local `origin/<default>`. Exit `0` when computed (stale or not, also with no architecture files), `1` for a missing or invalid `zones.yml` or a named milestone with no file, `5` when there is no `.forge/config.yml` or no default-branch ref.
 
-How to read it: "these components moved", not "the design is wrong". `/forge-architect <M> --update` decides, with you, whether the design must change. You rarely need to run the command yourself: when a milestone reaches `planning.next_milestone_threshold`, the Lead section of `forge status` shows the next milestone's architecture drift as an item with `/forge-architect <N> --update`. See [A day as a lead](lead-day.md#when-the-architecture-may-be-outdated).
+With one milestone given and stale, the text output ends with the command to run: `-> /forge-architect <M> --update` for a `ready` file, `-> /forge-architect <M>` for a `draft`. With no milestone given, a footer reminds you that commits are expected under the milestone being built, and that a milestone not planned yet should be re-checked with `/forge-architect <M> --update`.
+
+How to read it: "these components moved", not "the design is wrong". Architecture drift is normal for the milestone under development; it matters for milestones not planned yet. `/forge-architect <M> --update` decides, with you, whether the design must change: it starts from this list. You rarely need to run the command yourself: when the next milestone is due, the Lead section of `forge status` shows its architecture drift as an item with `/forge-architect <N> --update`. See [A day as a lead](lead-day.md#when-the-architecture-may-be-outdated).
 
 ## 5. Task plan
 

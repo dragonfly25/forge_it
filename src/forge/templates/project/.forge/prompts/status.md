@@ -12,7 +12,7 @@ Give the user a short, accurate picture: what they are working on, what the team
    `forge status --json`
    Add `--me` when the user only cares about their own work (it keeps the Me and Queue sections). Add `--milestone <id>` to look at one milestone.
 2. Read the sections: Me, Team, Queue, Blocked, Milestone, Health, and Lead.
-3. Read `data.lead`. It is `null` unless the user is a lead, and absent from the report with `--me`. When it is set, present its `items` first, in the order given: that order is the order to handle them. For each item give its `summary`, its milestone's lead (`owner`) when it is not the user, and its `command`. When `command` is `null`, say what the user must decide or edit instead (an escalation to settle, an `arch:` PR to review, specs to finish). Tell the lead to handle the items top to bottom. Do not reorder, merge or drop items.
+3. Read `data.lead`. The key is always present. It is `null` unless the user is a lead, and always `null` with `--me`. When it is set, present its `items` first, in the order given: that order is the order to handle them. For each item give its `summary`, its milestone's lead (`owner`) when it is not the user, and its `command`. A `null` command means a decision, a review or an edit: say which one (an escalation to settle, an `arch:` or `plan:` PR to review and merge, specs to finish, a proposal with no milestone to place in a plan or close). Tell the lead to handle the items top to bottom. Do not reorder, merge or drop items.
 4. Write a concise summary of the other sections in plain words. Lead with what needs action. Then list the rest in a few lines.
 5. Suggest next actions, based on what you see:
    - drift or a pending sync on my task: `/forge-sync`;

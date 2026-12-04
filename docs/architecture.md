@@ -103,7 +103,7 @@ Task model and state:
 | `refresh.py` | `forge refresh`: gather state, plan label changes, apply them. |
 | `radar.py` | `forge refresh --radar`: zone drift and stale-lease comments. |
 | `report.py` | The data model behind `forge status`. |
-| `lead.py` | The Lead section of `forge status`: who is a lead, and the ordered chores with their commands ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
+| `lead.py` | The Lead section of `forge status`: who is a lead, the milestone to prepare, and the ordered chores with their commands ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
 
 Claims:
 
@@ -135,7 +135,7 @@ Planning:
 | `spec.py` | Spec frontmatter, acceptance criteria, open questions. |
 | `plan.py` | Roadmap and plan models, offline `validate`. |
 | `plan_apply.py` | `forge plan apply`: idempotent issue upsert. |
-| `arch_drift.py` | `forge arch drift status`: the components of each `docs/architecture/<M>.md` with commits on the default branch since the file last changed. Read-only, no GitHub. The Lead section of `forge status` reuses it ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
+| `arch_drift.py` | `forge arch drift status`: the components of each `docs/architecture/<M>.md` with commits on the default branch since the last change to the file entered it (first-parent history). Read-only, no GitHub. The Lead section of `forge status` reuses it ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
 
 Project scaffolding and tool files:
 
@@ -213,7 +213,7 @@ How each command uses them:
 |---|---|
 | `next`, `reclaim` | 0 claimed; 3 nothing claimable, attempts exhausted, task not claimable, or a fresh claim; 5 preconditions; 1 other |
 | `heartbeat`, `release-claim` | 0 done; 5 no current task, claim not yours, not live; 1 other |
-| `status` | 0 report (for a lead, `data.lead` holds the Lead section; `null` otherwise); 5 no config, `gh` not logged in, shallow clone, unknown agent; 1 other |
+| `status` | 0 report (for a lead, `data.lead` holds the Lead section; `null` otherwise and with `--me`); 5 no config, `gh` not logged in, shallow clone, unknown agent; 1 other |
 | `task show` | 0 context; errors follow the same rules (5 preconditions, 1 other) |
 | `sync` | 0 pushed or up to date; 2 conflicts, failing checks, hook rejection; 4 escalated; 5 preconditions; 1 other |
 | `escalate` | 0 escalated; 5 no current task; 1 other |

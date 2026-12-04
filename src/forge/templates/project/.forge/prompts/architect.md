@@ -49,7 +49,7 @@ Check first that the user is a lead (`.forge/team.yml`). If not, say so and stop
 
 ### `<milestone> --update`
 An update stays in one session: no `split` and no `forge-arch-writer`.
-1. Read the existing `<milestone>.md` and `plans/<milestone>.yml` if it exists. Find what changed in the specs or the code since the architecture was written.
+1. Read the existing `<milestone>.md` and `plans/<milestone>.yml` if it exists. Find what changed in the specs or the code since the architecture was written. Run `forge arch drift status <milestone> --json` first: `data.milestones[0].components` lists the components and files that changed on the default branch since the architecture file last changed. Use it as the starting list of code to re-read. It is a hint, not the full answer: specs may have changed too, and a problem or an empty list does not prove that nothing changed.
 2. Propose the smallest set of changes and wait for the go. Do not rewrite sections that still hold.
 3. Follow steps 4 to 8 on the same branch name `arch/<milestone>`, writing the changes yourself instead of splitting.
 4. List which tasks in `plans/<milestone>.yml` the change affects: tasks whose `component` was renamed or removed, and tasks whose `implements` or `uses` name a changed or removed interface. The lead then runs `/forge-plan <milestone> --update` after this PR merges.
@@ -65,6 +65,9 @@ An update stays in one session: no `split` and no `forge-arch-writer`.
   - `1`: errors in the frontmatter of `<milestone>.md` or `overview.md` (every error except `missing_section`), or an invalid `.forge/zones.yml` or milestone argument. Fix the structure and run it again.
   - `5`: a precondition failed: no `.forge/config.yml`, no `<milestone>.md` (`architecture_missing`: write the frontmatter first, step 4), or `.forge/local/` is not ignored by git (`not_ignored`: add it to `.gitignore`; fragments must never be committed).
   - It runs no tier check and is offline.
+- `forge arch drift status` (`--update` only):
+  - `0`: computed, stale or not. A warning that the fetch failed means it used the local copy of the default branch: the list may be out of date. Read `data.milestones[0].problem` too.
+  - `1` or `5`: report `messages` to the user and go on without the hint. It changes nothing.
 - `2`, `3` and `4` are not expected from these calls. Report the output to the user.
 - `git` and `gh` failures when you push or open the PR (for example `gh` is not logged in): report the message and the fix. Do not work around it.
 

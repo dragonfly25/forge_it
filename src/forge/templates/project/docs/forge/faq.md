@@ -84,9 +84,9 @@ A project created before this setting has no `planning` block. A missing block, 
 
 ## `/forge-status` says an architecture "may be outdated". Is it wrong?
 
-Not necessarily. The Lead section shows this for the next milestone when code under the components of `docs/architecture/<milestone>.md` changed on the default branch since the file was last changed. Changes in contract zones and merge commits do not count. This is called architecture drift. It is not the drift on your task's zones that `/forge-sync` handles.
+Not necessarily. The Lead section shows this for the next milestone when code under the components of `docs/architecture/<milestone>.md` changed on the default branch since the last change to the file was merged. Changes in contract zones and merge commits do not count. This is called architecture drift. It is not the drift on your task's zones that `/forge-sync` handles. It is normal for the milestone being built, and matters for milestones not planned yet.
 
-It means "re-check", not "wrong". To see which components and files moved, run `forge arch drift status <milestone>`. Then run `/forge-architect <milestone> --update`: the agent finds what changed, proposes the smallest set of changes and waits for your go. Merging a change to the file resets the signal. If the design still holds, the signal stays until the file changes.
+It means "these components moved, re-check", not "wrong". To see which components and files moved, run `forge arch drift status <milestone>`. Then run `/forge-architect <milestone> --update`: the agent starts from that list, finds what changed, proposes the smallest set of changes and waits for your go. Merging its `arch:` PR resets the signal. If the agent finds nothing to change, there is no PR and the line stays: go on to `/forge-plan <milestone>`. The line disappears as soon as the `plan:` PR is open. Until the milestone is planned, it can appear again after later merges.
 
 ## Where is my profile, and does it hold secrets?
 

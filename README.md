@@ -76,7 +76,7 @@ Steps 1–3 set up the project. One lead does them, once. A lead who joins later
 
 Details for each step: [guide for the lead](docs/guides/lead.md).
 
-Day to day, run `/forge-status`. Its Lead section lists what is waiting for you, with the command to run for each item. See [A day as a lead](docs/guides/lead-day.md).
+Day to day, run `/forge-status`. Its Lead section lists what is waiting for you, in the order to handle it, with the command to run when there is one. See [A day as a lead](docs/guides/lead-day.md).
 
 ## Quickstart for developers
 
