@@ -150,6 +150,86 @@ def test_bool_wrong_type(value: object, kind: str) -> None:
     assert err.hint is not None and "b: true" in err.hint
 
 
+# -- float_ -----------------------------------------------------------------------------------
+
+
+def test_float_happy_default_and_null() -> None:
+    assert fields({"x": 0.5}).float_("x", default=0.7) == 0.5
+    assert fields({}).float_("x", default=0.7) == 0.7
+    assert fields({"x": None}).float_("x", default=0.7) == 0.7  # null → default, like int_
+
+
+def test_float_accepts_int_and_stores_float() -> None:
+    got = fields({"x": 1}).float_("x", default=0.7, max=1.0)
+    assert got == 1.0 and isinstance(got, float)
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [(True, "boolean"), (False, "boolean"), ("0.7", "string"), ([0.7], "list"), ({}, "mapping")],
+)
+def test_float_wrong_type(value: object, kind: str) -> None:
+    err = error_of(fields({"x": value}).float_, "x", default=0.7, min=0.0, max=1.0)
+    assert err.key == "x"
+    assert f"expected a number at least 0 and at most 1, got {kind}" in err.problem
+    assert err.hint == "write it as `x: 0.7` (a number at least 0 and at most 1)"
+
+
+def test_float_wrong_type_without_bounds() -> None:
+    err = error_of(fields({"x": "a"}).float_, "x", default=2.5)
+    assert "expected a number, got string" in err.problem
+    assert err.hint == "write it as `x: 2.5` (a number)"
+
+
+def test_float_inclusive_bounds() -> None:
+    f = fields({"lo": 0, "hi": 1.0})
+    assert f.float_("lo", default=0.5, min=0.0, max=1.0) == 0.0
+    assert f.float_("hi", default=0.5, min=0.0, max=1.0) == 1.0
+
+
+def test_float_below_min() -> None:
+    err = error_of(fields({"x": -0.1}).float_, "x", default=0.5, min=0.0)
+    assert err.problem == "must be at least 0, got -0.1"
+    assert err.hint == "write it as `x: 0.5` (a number at least 0)"
+
+
+def test_float_above_max() -> None:
+    err = error_of(fields({"x": 1.5}).float_, "x", default=0.5, max=1.0)
+    assert err.problem == "must be at most 1, got 1.5"
+    assert err.hint == "write it as `x: 0.5` (a number at most 1)"
+
+
+@pytest.mark.parametrize("value", [0, 0.0, -1])
+def test_float_exclusive_min(value: float) -> None:
+    err = error_of(
+        fields({"x": value}).float_, "x", default=0.7, min=0.0, max=1.0, min_exclusive=True
+    )
+    assert err.problem.startswith("must be above 0, got ")
+    assert err.hint == "write it as `x: 0.7` (a number above 0 and at most 1)"
+    assert fields({"x": 1e-9}).float_("x", default=0.7, min=0.0, min_exclusive=True) == 1e-9
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_float_rejects_nan_and_infinity_out_of_bounds(value: float) -> None:
+    err = error_of(
+        fields({"x": value}).float_, "x", default=0.7, min=0.0, max=1.0, min_exclusive=True
+    )
+    assert err.key == "x"
+
+
+def test_float_rejects_nan_without_bounds() -> None:
+    err = error_of(fields({"x": float("nan")}).float_, "x", default=0.7)
+    assert "nan" in err.problem
+
+
+def test_float_error_names_nested_key() -> None:
+    err = error_of(
+        fields({"t": 2}, "planning").float_, "t", default=0.7, min=0.0, max=1.0, min_exclusive=True
+    )
+    assert err.key == "planning.t"
+    assert err.hint == "write it as `t: 0.7` (a number above 0 and at most 1)"
+
+
 # -- str_list ---------------------------------------------------------------------------------
 
 

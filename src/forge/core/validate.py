@@ -183,6 +183,40 @@ class Fields:
             raise self.fail(key, f"must be >= {min}, got {value}", f"write it as `{key}: {min}`")
         return value
 
+    def float_(
+        self,
+        key: str,
+        *,
+        default: float,
+        min: float | None = None,
+        max: float | None = None,
+        min_exclusive: bool = False,
+    ) -> float:
+        """Return a number as a float, or ``default`` when absent or null.
+
+        YAML integers are accepted and converted (``1`` → ``1.0``); booleans, strings and
+        other types are rejected. ``min`` is inclusive unless ``min_exclusive`` is true;
+        ``max`` is always inclusive. NaN never satisfies a bound.
+        """
+        value = self.data.get(key)
+        if value is None:
+            return default
+        expected = _number_range(min, max, min_exclusive=min_exclusive)
+        fix = f"write it as {_yaml_example(key, f'{default:g}')} ({expected})"
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise self.fail(key, f"expected {expected}, got {type_name(value)}", fix)
+        number = float(value)
+        if min is not None:
+            above = number > min if min_exclusive else number >= min
+            if not above:
+                word = "above" if min_exclusive else "at least"
+                raise self.fail(key, f"must be {word} {min:g}, got {number:g}", fix)
+        if max is not None and not number <= max:
+            raise self.fail(key, f"must be at most {max:g}, got {number:g}", fix)
+        if number != number:  # NaN with no bounds: still not a usable number
+            raise self.fail(key, "must be a number, got .nan", fix)
+        return number
+
     def bool_(self, key: str, *, default: bool) -> bool:
         """Return a boolean value (integers are rejected), or ``default`` when absent."""
         value = self.data.get(key)
@@ -314,6 +348,16 @@ def _yaml_example(key: str, example: str) -> str:
     if not sep:
         return f"`{key}: {example}`"
     return f"`{leaf}: {example}` under `{parent}:`"
+
+
+def _number_range(lo: float | None, hi: float | None, *, min_exclusive: bool) -> str:
+    """Describe the accepted range in words, e.g. ``a number above 0 and at most 1``."""
+    parts: list[str] = []
+    if lo is not None:
+        parts.append(f"{'above' if min_exclusive else 'at least'} {lo:g}")
+    if hi is not None:
+        parts.append(f"at most {hi:g}")
+    return "a number" + (" " + " and ".join(parts) if parts else "")
 
 
 def _suggest(word: str, options: list[str]) -> str | None:

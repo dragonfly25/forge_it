@@ -262,6 +262,8 @@ def test_init_empty_repo_snapshot(repo: Path) -> None:
     assert config.project.name == "shop"
     assert config.github.repo == "acme/shop"
     assert config.adapters == ("generic", "claude", "codex")
+    assert config.planning.next_milestone_threshold == 0.7
+    assert "next_milestone_threshold: 0.7" in config_text
     assert "alice" in (repo / ".forge/team.yml").read_text()
     ci = (repo / ".github/workflows/forge-ci.yml").read_text()
     assert "v0.1.0" in ci and "${{ secrets.GITHUB_TOKEN }}" in ci

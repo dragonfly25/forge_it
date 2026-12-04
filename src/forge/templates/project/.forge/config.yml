@@ -55,10 +55,13 @@ resolvers:
 # The two bounds split the detail work between subagents. Up to the bound, one session
 # writes it; above it, `forge plan split` / `forge arch split` make ceil(N / bound)
 # balanced batches (for example 12 tasks with bound 10 give 6 + 6), one subagent each.
+# `next_milestone_threshold` is the share of a milestone's tasks that must be done before
+# `forge status` tells the lead to prepare the next milestone.
 planning:
   architecture: required           # required | optional
   max_tasks_per_agent: 10          # integer >= 1. Tasks per `forge-planner` (`forge plan split`). Default 10.
   max_components_per_agent: 3      # integer >= 1. Components per `forge-arch-writer` (`forge arch split`). Default 3.
+  next_milestone_threshold: 0.7    # number in (0, 1]. Share of a milestone's tasks done before the Lead section of `forge status` says to prepare the next milestone. Default 0.7.
 
 review:
   cross_provider: true             # prefer a reviewer whose agent uses a different provider
