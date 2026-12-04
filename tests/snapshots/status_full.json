@@ -422,6 +422,7 @@
       }
     ]
   },
+  "lead": null,
   "warnings": [
     "issue #15: labelled forge:task but has no Forge block (fix: add the block or remove the label); issue skipped",
     "spec specs/m1/missing.md not found (referenced by M1-T10); its acceptance criteria are not counted"

@@ -180,6 +180,7 @@
   "blocked": null,
   "milestone": null,
   "health": null,
+  "lead": null,
   "warnings": [
     "issue #15: labelled forge:task but has no Forge block (fix: add the block or remove the label); issue skipped"
   ]

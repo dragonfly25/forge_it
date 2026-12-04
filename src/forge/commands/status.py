@@ -1,8 +1,9 @@
 """`forge status [--me] [--milestone M]`: the team snapshot of spec §11.3 (ADR 0010). Read-only.
 
 The report itself is built by :func:`forge.core.report.build_status`; this module loads the
-inputs (config, profile, zones, presets), turns warnings into messages and renders the
-``data`` payload for humans with rich.
+inputs (config, profile, zones, presets, team and roadmap), turns warnings into messages and
+renders the ``data`` payload for humans with rich. A lead also gets the Lead section
+(:mod:`forge.core.lead`): the coordination chores waiting for them, each with its command.
 """
 
 from __future__ import annotations
@@ -53,7 +54,11 @@ def status(
         ),
     ] = None,
 ) -> None:
-    """Show me, team, queue, blocked, milestone and health (spec §11.3)."""
+    """Show me, team, queue, blocked, milestone and health (spec §11.3).
+
+    A lead (role `lead` in .forge/team.yml, or a milestone `lead` in plans/roadmap.yml) also
+    gets a Lead section: the chores waiting for them, in order, each with the command to run.
+    """
     opts = get_options(ctx)
     options = StatusOptions(me_only=me, milestone=milestone)
 
@@ -67,6 +72,8 @@ def status(
         notes: list[str] = []
         profile, agent = _claims.load_optional_profile(opts, notes)
         zones = _claims.try_load_zones(app, notes)
+        team = _claims.try_load_team(app, notes)
+        roadmap = _claims.try_load_roadmap(app, notes)
         report = build_status(
             StatusContext(
                 config=app.config,
@@ -78,6 +85,8 @@ def status(
                 agent=agent,
                 clock=lambda: _claims.clock(),
                 repo_root=app.root,
+                team=team,
+                roadmap=roadmap,
             ),
             options,
         )
@@ -123,6 +132,7 @@ def render_status(data: dict[str, Any], *, width: int | None = None) -> str:
         "blocked": _render_blocked,
         "milestone": _render_milestone,
         "health": _render_health,
+        "lead": _render_lead,
     }
     for index, name in enumerate(sections):
         if index:
@@ -519,3 +529,30 @@ def _render_health(console: Console, health: dict[str, Any] | None, now: datetim
         _check(console, False, f"proposals awaiting the lead: {_more(listed, 3)}")
     else:
         _check(console, True, "no proposals awaiting the lead")
+
+
+# --------------------------------------------------------------------------- Lead
+
+
+def _render_lead(console: Console, lead: dict[str, Any] | None, now: datetime) -> None:
+    """The chores waiting for the lead, numbered in do-order, each with its command."""
+    if lead is None:
+        _heading(console, "Lead")
+        _none(console)
+        return
+    items: list[dict[str, Any]] = lead["items"]
+    _heading(console, "Lead", Text(f"{lead['login']} · {len(items)} to do", style="dim"))
+    if not items:
+        _check(console, True, "nothing is waiting for you")
+        return
+    width = len(str(len(items)))
+    for index, item in enumerate(items, start=1):
+        number = f"{index}.".rjust(width + 1)
+        line = Text(f"  {number} ")
+        line.append(item["summary"])
+        console.print(line)
+        command = item.get("command")
+        if command:
+            arrow = Text(" " * (width + 4) + "-> ")
+            arrow.append(command, style="cyan")
+            console.print(arrow)

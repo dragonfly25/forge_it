@@ -32,6 +32,7 @@ from forge.core.delegation import delegation_for
 from forge.core.errors import ExitCode, ForgeError, PreconditionError
 from forge.core.models import check_profile
 from forge.core.output import Level, Result
+from forge.core.plan import Roadmap, load_roadmap
 from forge.core.presets import load_presets
 from forge.core.profile import AgentProfile, Profile, load_profile, profile_path, select_agent
 from forge.core.team import TEAM_PATH, Team, load_team
@@ -306,6 +307,15 @@ def try_load_team(app: AppContext, warnings: list[str]) -> Team | None:
         return load_team(app.root)
     except ForgeError as exc:
         warnings.append(f"team.yml not used: {exc.message}")
+        return None
+
+
+def try_load_roadmap(app: AppContext, warnings: list[str]) -> Roadmap | None:
+    """Load ``plans/roadmap.yml`` when it exists; an invalid file becomes a warning."""
+    try:
+        return load_roadmap(app.root)
+    except ForgeError as exc:
+        warnings.append(f"plans/roadmap.yml not used: {exc.message}")
         return None
 
 
