@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 ### Added
 
 - **Lead view and architecture drift** (ADR 0024):
@@ -15,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **`/forge-status` prompt**: for a lead, presents the Lead section first, in order, with each command, and never runs them. It can call `forge arch drift status` when the lead asks why an architecture is flagged.
   - **`/forge-architect --update` prompt**: runs `forge arch drift status <M> --json` first and uses the components and files it lists as the starting list of code to re-read.
   - **Guide**: [A day as a lead](docs/guides/lead-day.md), with simple use cases. The project template `docs/forge/roles.md` gains a "Your day as a lead" block, and `faq.md` a question on an architecture that "may be outdated". Existing projects can copy both into their own files.
-- **Compatibility**: these features are released as Forge 0.3.0. Forge rejects unknown config keys, so a project that sets `planning.next_milestone_threshold` must raise `forge_version` (for example `">=0.3,<0.4"`) in the same PR. Projects that do not set it are unaffected. Existing projects get the updated `status.md` and `architect.md` prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`.
+- **Compatibility**: v0.2.0 rejects the new config key as unknown, so this release is 0.3.0. A project that sets `planning.next_milestone_threshold` must raise `forge_version` (for example `">=0.3,<0.4"`) in the same PR. Projects that do not set it are unaffected. Existing projects get the updated `status.md` and `architect.md` prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`.
 
 ### Changed
 

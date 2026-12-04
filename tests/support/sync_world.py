@@ -52,7 +52,7 @@ def sync_config(
     lease_hours: int = 24,
 ) -> ForgeConfig:
     data: dict[str, Any] = {
-        "forge_version": ">=0.2,<0.3",
+        "forge_version": ">=0.3,<0.4",
         "project": {"name": "shop", "default_branch": "main"},
         "github": {"repo": "acme/shop"},
         "lease_hours": lease_hours,
