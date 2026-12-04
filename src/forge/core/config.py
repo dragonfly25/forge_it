@@ -124,12 +124,16 @@ class PlanningConfig:
 
     ``architecture`` defaults to ``optional`` when the section or the key is missing, so
     projects created before ADR 0019 keep working. The two ``max_*`` limits are read by
-    multi-agent planning (ADR 0020).
+    multi-agent planning (ADR 0020). ``next_milestone_threshold`` is the share of a
+    milestone's tasks, in ``(0, 1]``, that must be done before the Lead section of
+    ``forge status`` says to prepare the next milestone (spec §9.2); it defaults to 0.7
+    when the key is missing.
     """
 
     architecture: ArchitectureMode = "optional"
     max_tasks_per_agent: int = 10
     max_components_per_agent: int = 3
+    next_milestone_threshold: float = 0.7
 
 
 @dataclass(frozen=True)
@@ -462,12 +466,22 @@ def _delegation(f: Fields) -> DelegationConfig:
 
 
 def _planning(f: Fields) -> PlanningConfig:
-    f.reject_unknown(("architecture", "max_tasks_per_agent", "max_components_per_agent"))
+    f.reject_unknown(
+        (
+            "architecture",
+            "max_tasks_per_agent",
+            "max_components_per_agent",
+            "next_milestone_threshold",
+        )
+    )
     mode = cast(ArchitectureMode, f.choice("architecture", ARCHITECTURE_MODES, default="optional"))
     return PlanningConfig(
         architecture=mode,
         max_tasks_per_agent=f.int_("max_tasks_per_agent", default=10, min=1),
         max_components_per_agent=f.int_("max_components_per_agent", default=3, min=1),
+        next_milestone_threshold=f.float_(
+            "next_milestone_threshold", default=0.7, min=0.0, max=1.0, min_exclusive=True
+        ),
     )
 
 

@@ -234,7 +234,7 @@ Without `--submit`, it prints the review context: the PR, the linked task and it
 
 **Inputs.** A spec (`specs/<milestone>/<feature>.md`) has frontmatter (`milestone`, `status: draft|ready`, `owner`) and acceptance criteria `AC-n`, unique within a milestone. A `ready` spec needs every open question marked `RESOLVED`, or none. `plans/roadmap.yml` lists milestones as demoable vertical slices, with a lead. A plan `plans/<milestone>.yml` lists the tasks.
 
-**The `/forge-plan` prompt** asks questions first, proposes milestones, splits the spec, writes the plan contract-first and runs validate until there are no errors. Both the roadmap and each plan arrive as PRs (`plan: roadmap`, `plan: M1`). Milestone N+1 is planned in detail when milestone N is about 70% done.
+**The `/forge-plan` prompt** asks questions first, proposes milestones, splits the spec, writes the plan contract-first and runs validate until there are no errors. Both the roadmap and each plan arrive as PRs (`plan: roadmap`, `plan: M1`). Milestone N+1 is planned in detail when milestone N is about 70% done. The share is `planning.next_milestone_threshold` in `.forge/config.yml` (default `0.7`, a number above 0 and at most 1), and the Lead section of `forge status` says when it is reached ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md), see section 10).
 
 **Sequence.** The lead runs `/forge-plan roadmap`, then `/forge-architect M1`, merges the `arch: M1` PR, and only then runs `/forge-plan M1`. The architecture comes before the task plan.
 
@@ -252,6 +252,18 @@ Each milestone has an architecture in the project repository, reviewed through i
 **The plan follows the architecture.** A plan task names its `component`. A `type: contract` task `implements` one interface. Any task can `use` interfaces. `/forge-plan` never adds a component or an interface. If the architecture is missing, in draft or too thin, it stops and sends the lead back to `/forge-architect <M>`.
 
 **Mode.** `planning.architecture` in `.forge/config.yml` is `required` or `optional`. `forge init` writes `required`. A config without the key is `optional`. With `optional` and no `<M>.md` file, `forge plan validate` skips the architecture checks.
+
+**Architecture drift** ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). `forge arch drift status [<M>]` lists, for each `docs/architecture/M<n>.md` (or the one given), the components that had commits on the default branch since the file last changed. It is read-only and keeps no state.
+
+- **Components**: those declared in `<M>.md`, plus the producers and consumers of its interfaces, resolved through `overview.md`.
+- **Paths**: a changed path counts when it matches one of the component's zones and no contract zone. Contract zones are guarded by plan validation and sync escalation.
+- **Commits**: merge commits are excluded. With squash merges, one commit is one PR.
+- **Baseline**: the commit through which the last change to `<M>.md` entered the default branch, on its first-parent history: the squash commit, or the merge commit of the `arch:` PR with merge commits. Merging the `arch:` PR resets it in both workflows. A file with no commit on the default branch gets a `problem` and is not stale.
+- **No GitHub**: it fetches the default branch. Offline, it warns and uses the local `origin/<default>`.
+- **Exit codes**: `0` computed (stale or not, also with no architecture files); `1` `zones.yml` missing or invalid, or a named milestone with no file; `5` no `.forge/config.yml` or no default-branch ref.
+- **Text view**: with one milestone given and stale, it ends with `-> /forge-architect <M> --update` (`ready`) or `-> /forge-architect <M>` (`draft`). With no milestone given there is no per-milestone hint, only a footer: commits are expected under a milestone that is being built, and a milestone not planned yet should be re-checked with `/forge-architect <M> --update`.
+
+It says "these components moved", not "the design is wrong". Drift is normal for the milestone under development and matters for milestones not planned yet. `/forge-architect <M> --update` starts from this list and decides, with the lead. It is not the task drift of section 10.
 
 ### `forge plan validate <milestone>`
 
@@ -331,6 +343,31 @@ During `/forge-dev`, discovered work becomes `forge propose --title T --body-fil
 | Blocked | by dependencies, by `blocked:conflict` |
 | Milestone | done/total, waves, AC coverage |
 | Health | CLI vs `forge_version`, profile constraints, newer presets, unknown labels, issues without metadata, proposals awaiting the lead |
+| Lead | leads only: the lead's chores, in the order to handle them, each with the command to run |
+
+**Lead section** ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). It is shown only when the caller is a lead: a member with role `lead` in `.forge/team.yml`, or the `lead` of a milestone in `plans/roadmap.yml`. Non-leads get `"lead": null`. It is the last section, is omitted with `--me` (`"lead": null`; `team.yml` and `roadmap.yml` are not read) and is not filtered by `--milestone`. It is read-only and adds no GitHub API call. Specs and architecture files are read from the working tree. `health.proposals` and `blocked.by_conflict` stay where they are; the Lead section repeats them as chores. Each `health.proposals[]` entry has a `milestone` key (`null` when the issue has none).
+
+JSON: `"lead": {"login", "threshold", "items": [{"kind", "milestone", "owner", "summary", "command", "details"}]}`. `owner` is the roadmap lead of the item's milestone, or `null`. `command` is `null` when the action is a decision, a review or an edit. Items, in this order:
+
+| `kind` | When | `command` |
+|---|---|---|
+| `escalations` | open tasks labeled `blocked:conflict` | none: decide who resolves each |
+| `architecture_pr` | an open PR titled `arch: M<n>` | none: review and merge the PR |
+| `plan_pr` | an open PR titled `plan: M<n>` or `plan: roadmap` (`milestone` is `null` for the roadmap) | none: review and merge the PR |
+| `proposals` | open issues labeled `status:proposed`, one item per milestone | `/forge-plan <M> --update`; none for proposals with no milestone |
+| `release` | every counted task of a milestone is done, its GitHub milestone is open, and it has no open task issue | `/forge-release <M>` |
+| `spec_not_ready` | milestone N to prepare: a roadmap spec is missing, not `ready`, or has unresolved open questions | none: edit the specs |
+| `architecture_missing` | N: no `<N>.md` and `planning.architecture: required` | `/forge-architect <N>` |
+| `architecture_invalid` | N: `<N>.md` cannot be read | `forge arch validate <N>` |
+| `architecture_draft` | N: `<N>.md` has `status: draft` | `/forge-architect <N>` |
+| `architecture_drift` | N: `<N>.md` is `ready` and has architecture drift (section 9) | `/forge-architect <N> --update` |
+| `plan_next` | N is not planned yet | `/forge-plan <N>` |
+
+Proposals come before release because a proposal usually targets the milestone about to be released. An open proposed task, or a task issue with a broken block, hides the `release` item, because `forge release` would refuse.
+
+**The milestone to prepare.** The last six items form one chain for one milestone N, at most one per report, in roadmap list order. A milestone is planned when it has at least one task issue that is neither dropped nor proposed. N is the first roadmap milestone that is not planned. The chain is shown when N is the first roadmap entry, or when the entry before it has `done / total >= planning.next_milestone_threshold`. Progress counts tasks as the Milestone section does (dropped and proposed tasks excluded). If a later roadmap milestone is already planned, N was skipped on purpose and nothing is shown. There is at most one architecture item. While an `arch: N` PR is open, the architecture item is hidden. While a `plan: N` PR is open, the whole chain is hidden.
+
+**Text view.** The header is `Lead  <login> · N to do`. Items are numbered, and a command is printed on the next line as `-> <command>`. ` (lead: <owner>)` follows the summary when the item's milestone has a roadmap lead who is not the caller. With no items the section prints `✓ nothing is waiting for you`.
 
 It exits 0 whenever the report is produced. It exits 5 without `.forge/config.yml`, without `gh` login, on a shallow clone, or with an unknown `--agent`.
 
@@ -369,7 +406,7 @@ Delegation decides whether the main agent writes a task's code itself or acts as
 
 ## 13. Cross-cutting rules
 
-- **Version pin.** `.forge/config.yml` sets `forge_version`, a PEP 440 specifier. Forge compares the CLI's base version, so `0.1.0.dev0` satisfies `>=0.1,<0.2` ([ADR 0003](decisions/0003-version-compatibility.md)). A mismatch is a warning in `setup`, `status`, `escalate`, `propose`, `plan validate`, `sync --abort` and `review` without `--submit`. It is exit 5 in `next`, `reclaim`, `sync` (except `--abort`), `ship`, `plan apply`, `release` and `review --submit`.
+- **Version pin.** `.forge/config.yml` sets `forge_version`, a PEP 440 specifier. Forge compares the CLI's base version, so `0.1.0.dev0` satisfies `>=0.1,<0.2` ([ADR 0003](decisions/0003-version-compatibility.md)). A mismatch is a warning in `setup`, `status`, `escalate`, `propose`, `plan validate`, `arch drift status`, `sync --abort` and `review` without `--submit`. It is exit 5 in `next`, `reclaim`, `sync` (except `--abort`), `ship`, `plan apply`, `release` and `review --submit`.
 - **Models.** Repository files speak in tiers and effort. The profile in `~/.config/forge/profile.yml` (`%APPDATA%\forge\profile.yml` on Windows) maps them to concrete models. A task's tier picks the model, `config.models.min_tier_for` can raise it, and manual overrides can only raise it. An agent serves a tier with the lowest mapped tier at or above it ([ADR 0005](decisions/0005-model-resolution-and-constraints.md)).
 - **Identity.** The claim login is the authenticated GitHub user. If the profile's `github` differs from the `gh` login, claims stop with exit 5.
 - **Credentials.** Forge never stores credentials. The profile holds labels only.

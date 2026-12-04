@@ -27,6 +27,7 @@ from forge.core.errors import PreconditionError
 from forge.core.git import Git
 from forge.core.github import CiStatus
 from forge.core.github_fake import FakeGitHub
+from forge.core.plan import Roadmap, parse_roadmap
 from forge.core.profile import AgentProfile
 from forge.core.report import (
     QUEUE_SIZE,
@@ -35,6 +36,7 @@ from forge.core.report import (
     StatusReport,
     build_status,
 )
+from forge.core.team import parse_team
 from forge.core.tiers import Tier
 from forge.core.validate import Fields
 from forge.core.workspace import CurrentTask, write_current
@@ -236,9 +238,9 @@ def test_full_scenario_sections(seeder: Seeder) -> None:
     assert health["unknown_labels"] == [{"label": "status:wip", "issues": [n["ready1"]]}]
     assert [p["issue"] for p in health["without_metadata"]] == [n["nometa"]]
     assert health["without_metadata"][0]["error"] == "no Forge block"
-    assert [(p["issue"], p["task"], p["forge_task"]) for p in health["proposals"]] == [
-        (n["proposal"], "M1-T12", True)
-    ]
+    assert [
+        (p["issue"], p["task"], p["forge_task"], p["milestone"]) for p in health["proposals"]
+    ] == [(n["proposal"], "M1-T12", True, "M1")]
     assert any("specs/m1/missing.md" in w for w in data["warnings"])
     # read-only: nothing pushed from my clone
     assert alice.pushes == []
@@ -505,6 +507,7 @@ def test_proposals_include_issues_without_forge_task(seeder: Seeder) -> None:
             "url": loose.url,
             "task": None,
             "forge_task": False,
+            "milestone": None,
         }
     ]
 
@@ -596,3 +599,216 @@ def test_me_current_task_delegation_without_profile(seeder: Seeder) -> None:
     data = build_status(seeder.ctx("alice", agent=None)).to_data()
     delegation = data["me"]["current"]["delegation"]
     assert (delegation["mode"], delegation["reason"]) == ("off", "no profile")
+
+
+# --------------------------------------------------------------------------- Lead section
+
+LEAD_TEAM = parse_team(
+    Fields(
+        {
+            "members": [
+                {"github": "Alice", "roles": ["dev", "lead"]},
+                {"github": "bob", "roles": ["dev"]},
+            ]
+        },
+        ".forge/team.yml",
+    )
+)
+DEV_TEAM = parse_team(Fields({"members": [{"github": "alice", "roles": ["dev"]}]}, "team.yml"))
+
+
+def lead_roadmap(m1_lead: str | None = "alice") -> Roadmap:
+    m1: dict[str, Any] = {"id": "M1", "title": "Core"}
+    if m1_lead is not None:
+        m1["lead"] = m1_lead
+    return parse_roadmap(
+        {
+            "milestones": [
+                m1,
+                {"id": "M3", "title": "Pay", "lead": "carol", "specs": ["specs/m3/pay.md"]},
+                {"id": "M4", "title": "Ship", "lead": "dan"},
+            ]
+        },
+        Path("plans/roadmap.yml"),
+    )
+
+
+LEAD_CONFIG = config_with(planning={"architecture": "required", "next_milestone_threshold": 0.1})
+
+
+def seed_lead(s: Seeder) -> dict[str, int]:
+    """``seed_full`` plus a finished open milestone M5 and a draft ``arch: M4`` pull request."""
+    n = seed_full(s)
+    n["m5"] = s.task("M5-T01", ["docs"], closed="completed")
+    n["arch_pr"] = (
+        s.as_user("bob").create_pull("arch: M4", "", "arch/m4", "main", draft=True).number
+    )
+    return n
+
+
+def test_lead_section_absent_for_a_non_lead(seeder: Seeder) -> None:
+    seed_full(seeder)
+    for team, roadmap in ((None, None), (DEV_TEAM, None), (DEV_TEAM, lead_roadmap(None))):
+        data = build_status(seeder.ctx("alice", team=team, roadmap=roadmap)).to_data()
+        assert data["sections"] == list(SECTIONS)
+        assert data["lead"] is None
+
+
+def test_lead_section_for_a_team_lead(seeder: Seeder) -> None:
+    n = seed_lead(seeder)
+    ctx = seeder.ctx("alice", team=LEAD_TEAM, roadmap=lead_roadmap(None), config=LEAD_CONFIG)
+    data = build_status(ctx).to_data()
+    assert data["sections"] == [*SECTIONS, "lead"]
+    lead = data["lead"]
+    assert (lead["login"], lead["threshold"]) == ("alice", 0.1)
+    got = [(i["kind"], i["milestone"], i["owner"], i["command"]) for i in lead["items"]]
+    assert got == [
+        ("escalations", None, None, None),
+        ("architecture_pr", "M4", "dan", None),
+        ("proposals", "M1", None, "/forge-plan M1 --update"),
+        ("release", "M5", None, "/forge-release M5"),
+        ("spec_not_ready", "M3", "carol", None),
+        ("architecture_missing", "M3", "carol", "/forge-architect M3"),
+        ("plan_next", "M3", "carol", "/forge-plan M3"),
+    ]
+    items = {i["kind"]: i for i in lead["items"]}
+    assert items["escalations"]["details"]["tasks"][0]["issue"] == n["conflict"]
+    assert items["proposals"]["summary"] == f"1 proposal(s) waiting for M1: #{n['proposal']}"
+    assert items["architecture_pr"]["details"]["pr"] == n["arch_pr"]
+    assert items["plan_next"]["summary"] == "M1 is 10% done (1/10): time to plan M3"
+    # Health and Blocked keep their own copies
+    assert [p["issue"] for p in data["health"]["proposals"]] == [n["proposal"]]
+    assert [t["issue"] for t in data["blocked"]["by_conflict"]] == [n["conflict"]]
+
+
+def test_lead_section_for_a_roadmap_only_lead(seeder: Seeder) -> None:
+    seed_full(seeder)
+    data = build_status(seeder.ctx("alice", roadmap=lead_roadmap("ALICE"))).to_data()
+    assert data["sections"][-1] == "lead"
+    assert data["lead"]["login"] == "alice"
+
+
+def test_lead_section_with_nothing_waiting(seeder: Seeder) -> None:
+    seeder.task("M1-T01", ["api"])
+    data = build_status(seeder.ctx("alice", team=LEAD_TEAM)).to_data()
+    assert data["lead"] == {"login": "alice", "threshold": 0.7, "items": []}
+
+
+def test_lead_section_is_omitted_with_me(seeder: Seeder) -> None:
+    seed_lead(seeder)
+    ctx = seeder.ctx("alice", team=LEAD_TEAM, roadmap=lead_roadmap(), config=LEAD_CONFIG)
+    data = build_status(ctx, StatusOptions(me_only=True)).to_data()
+    assert data["sections"] == ["me", "queue"]
+    assert data["lead"] is None
+
+
+def test_lead_section_is_not_scoped_by_milestone(seeder: Seeder) -> None:
+    seed_lead(seeder)
+    ctx = seeder.ctx("alice", team=LEAD_TEAM, roadmap=lead_roadmap(), config=LEAD_CONFIG)
+    full = build_status(ctx).to_data()["lead"]
+    scoped = build_status(ctx, StatusOptions(milestone="M2")).to_data()
+    assert scoped["blocked"]["by_conflict"] == []  # Blocked is scoped...
+    assert scoped["lead"] == full  # ...the Lead section is not
+
+
+def test_lead_section_adds_no_github_call(seeder: Seeder, git_world: GitWorld) -> None:
+    seed_lead(seeder)
+    alice = seeder.world.git("alice")
+    alice.pushes.clear()
+    remote = git_world.remote_git
+    refs_before = remote.list_refs("refs/heads")
+    plain = ReadOnlyGitHub(seeder.fake)
+    build_status(seeder.ctx("alice", github=plain, config=LEAD_CONFIG))
+    lead = ReadOnlyGitHub(seeder.fake)
+    ctx = seeder.ctx(
+        "alice", github=lead, team=LEAD_TEAM, roadmap=lead_roadmap(), config=LEAD_CONFIG
+    )
+    report = build_status(ctx)
+    assert report.lead is not None and report.lead.items
+    assert lead.writes == [] and plain.writes == []
+    assert lead.calls == plain.calls
+    assert lead.calls.count("list_issues") == plain.calls.count("list_issues")
+    assert alice.pushes == []
+    assert remote.list_refs("refs/heads") == refs_before
+
+
+def test_status_lead_snapshot(seeder: Seeder, git_world: GitWorld) -> None:
+    seed_lead(seeder)
+    ctx = seeder.ctx("alice", team=LEAD_TEAM, roadmap=lead_roadmap(), config=LEAD_CONFIG)
+    if check_snapshot("status_lead.json", build_status(ctx), git_world.base):
+        pytest.skip("snapshot updated; review the diff of tests/snapshots/")
+
+
+def two_milestones() -> Roadmap:
+    return parse_roadmap(
+        {"milestones": [{"id": "M1", "title": "Core"}, {"id": "M2", "title": "Next"}]},
+        Path("plans/roadmap.yml"),
+    )
+
+
+def lead_items(seeder: Seeder, roadmap: Roadmap | None = None) -> list[tuple[str, str | None]]:
+    lead = build_status(seeder.ctx("alice", team=LEAD_TEAM, roadmap=roadmap)).to_data()["lead"]
+    return [(i["kind"], i["milestone"]) for i in lead["items"]]
+
+
+def test_lead_milestone_with_only_proposed_or_dropped_tasks_is_not_planned(
+    seeder: Seeder,
+) -> None:
+    seeder.task("M1-T01", ["api"], closed="completed")
+    seeder.task("M2-T01", ["api"], labels=["status:proposed"])
+    seeder.task("M2-T02", ["api"], closed="not_planned")
+    items = lead_items(seeder, two_milestones())
+    assert ("plan_next", "M2") in items
+    assert ("proposals", "M2") in items
+    # one real task makes M2 planned: the chain goes away
+    seeder.task("M2-T03", ["api"])
+    assert [k for k, _ in lead_items(seeder, two_milestones())] == ["proposals", "release"]
+
+
+def test_lead_release_waits_for_every_open_task_issue(seeder: Seeder) -> None:
+    seeder.task("M1-T01", ["api"], closed="completed")
+    assert lead_items(seeder) == [("release", "M1")]
+    # an open proposed task is not counted, but `forge release` refuses it
+    proposed = seeder.task("M1-T02", ["api"], labels=["status:proposed"])
+    assert lead_items(seeder) == [("proposals", "M1")]
+    seeder.fake.update_issue(proposed, state="closed", state_reason="not_planned")
+    assert lead_items(seeder) == [("release", "M1")]
+    # so does an open forge:task issue whose block cannot be read
+    broken = seeder.as_user("lead").create_issue(
+        "Broken",
+        "<!-- forge:begin -->\n```yaml\nid: [\n```\n<!-- forge:end -->\n",
+        labels=["forge:task"],
+        milestone="M1",
+    )
+    assert lead_items(seeder) == []
+    seeder.fake.update_issue(broken.number, state="closed", state_reason="completed")
+    assert lead_items(seeder) == [("release", "M1")]
+
+
+def test_lead_first_milestone_of_a_fresh_project(seeder: Seeder) -> None:
+    seeder.milestone("M1")
+    lead = build_status(seeder.ctx("alice", team=LEAD_TEAM, roadmap=two_milestones())).to_data()[
+        "lead"
+    ]
+    (plan,) = lead["items"]
+    assert (plan["kind"], plan["milestone"], plan["command"]) == (
+        "plan_next",
+        "M1",
+        "/forge-plan M1",
+    )
+    assert plan["summary"] == "M1 is the first milestone: time to plan it"
+
+
+def test_lead_open_plan_pr_replaces_the_chain(seeder: Seeder) -> None:
+    seeder.task("M1-T01", ["api"], closed="completed")
+    pr = seeder.as_user("bob").create_pull("plan: M2", "", "plan/m2", "main", draft=True)
+    lead = build_status(seeder.ctx("alice", team=LEAD_TEAM, roadmap=two_milestones())).to_data()[
+        "lead"
+    ]
+    assert [(i["kind"], i["milestone"]) for i in lead["items"]] == [
+        ("plan_pr", "M2"),
+        ("release", "M1"),
+    ]
+    assert lead["items"][0]["summary"] == (
+        f"PR #{pr.number} `plan: M2` is open (draft): review and merge it"
+    )

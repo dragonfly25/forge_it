@@ -418,10 +418,12 @@
         "author": "lead",
         "url": "https://github.com/acme/shop/issues/14",
         "task": "M1-T12",
-        "forge_task": true
+        "forge_task": true,
+        "milestone": "M1"
       }
     ]
   },
+  "lead": null,
   "warnings": [
     "issue #15: labelled forge:task but has no Forge block (fix: add the block or remove the label); issue skipped",
     "spec specs/m1/missing.md not found (referenced by M1-T10); its acceptance criteria are not counted"

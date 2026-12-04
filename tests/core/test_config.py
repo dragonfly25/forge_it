@@ -430,7 +430,10 @@ def test_parse_delegation_mode() -> None:
 def test_planning_defaults_to_optional_when_absent(tmp_path: Path) -> None:
     write(tmp_path, MINIMAL)
     assert load_config(tmp_path).planning == PlanningConfig(
-        architecture="optional", max_tasks_per_agent=10, max_components_per_agent=3
+        architecture="optional",
+        max_tasks_per_agent=10,
+        max_components_per_agent=3,
+        next_milestone_threshold=0.7,
     )
 
 
@@ -443,8 +446,8 @@ def test_planning_defaults_to_optional_when_absent(tmp_path: Path) -> None:
         ("planning:\n  architecture: optional\n", PlanningConfig(architecture="optional")),
         (
             "planning:\n  architecture: required\n  max_tasks_per_agent: 1\n"
-            "  max_components_per_agent: 1\n",
-            PlanningConfig("required", 1, 1),
+            "  max_components_per_agent: 1\n  next_milestone_threshold: 0.5\n",
+            PlanningConfig("required", 1, 1, 0.5),
         ),
     ],
     ids=["empty-block", "missing-architecture-key", "required", "optional", "all-keys"],
@@ -483,3 +486,64 @@ def test_planning_errors_name_key_and_fix(
     err = config_error(tmp_path, MINIMAL + section)
     assert err.key == key
     assert fix_part in (err.hint or "") or fix_part in err.message
+
+
+# -- planning.next_milestone_threshold --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "",
+        "planning: {}\n",
+        "planning:\n  architecture: required\n",
+        "planning:\n  max_tasks_per_agent: 4\n",
+    ],
+    ids=["no-section", "empty-section", "only-architecture", "only-max-tasks"],
+)
+def test_next_milestone_threshold_defaults_to_0_7(tmp_path: Path, section: str) -> None:
+    write(tmp_path, MINIMAL + section)
+    assert load_config(tmp_path).planning.next_milestone_threshold == 0.7
+
+
+def test_next_milestone_threshold_null_means_default(tmp_path: Path) -> None:
+    # Consistent with the integer keys of `Fields.int_`: an explicit null reads as absent.
+    write(tmp_path, MINIMAL + "planning:\n  next_milestone_threshold: null\n")
+    assert load_config(tmp_path).planning.next_milestone_threshold == 0.7
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("0.5", 0.5), ("1", 1.0), ("1.0", 1.0), ("0.01", 0.01), ("0.7", 0.7)],
+)
+def test_next_milestone_threshold_valid(tmp_path: Path, text: str, expected: float) -> None:
+    write(tmp_path, MINIMAL + f"planning:\n  next_milestone_threshold: {text}\n")
+    got = load_config(tmp_path).planning.next_milestone_threshold
+    assert got == expected and isinstance(got, float)
+
+
+@pytest.mark.parametrize(
+    ("text", "problem_part"),
+    [
+        ("0", "must be above 0"),
+        ("0.0", "must be above 0"),
+        ("-0.1", "must be above 0"),
+        ("1.5", "must be at most 1"),
+        ("2", "must be at most 1"),
+        (".inf", "must be at most 1"),
+        (".nan", "must be above 0"),
+        ("true", "got boolean"),
+        ('"0.7"', "got string"),
+        ("seventy", "got string"),
+        ("[0.7]", "got list"),
+    ],
+)
+def test_next_milestone_threshold_invalid_names_key_and_fix(
+    tmp_path: Path, text: str, problem_part: str
+) -> None:
+    err = config_error(tmp_path, MINIMAL + f"planning:\n  next_milestone_threshold: {text}\n")
+    assert err.key == "planning.next_milestone_threshold"
+    assert problem_part in err.problem
+    assert err.hint == (
+        "write it as `next_milestone_threshold: 0.7` (a number above 0 and at most 1)"
+    )

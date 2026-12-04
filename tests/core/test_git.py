@@ -1003,6 +1003,105 @@ def test_commits_with_files_excludes_merges(git_world: GitWorld) -> None:
     assert by_sha == {left: ("left.txt",), right: ("right.txt",)}
 
 
+# --------------------------------------------------------------------------- last_commit_for_path
+
+
+def test_last_commit_for_path(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    first = git_world.commit_file(alice, "docs/a.md", "one\n", "docs: a")
+    git_world.commit_file(alice, "src/b.py", "b\n", "feat: b")
+    second = alice.commit("chore: empty", allow_empty=True)  # does not touch docs/a.md
+    third = git_world.commit_file(alice, "docs/a.md", "two\n", "docs: a v2")
+    git_world.commit_file(alice, "src/c.py", "c\n", "feat: c")
+
+    found = alice.last_commit_for_path("HEAD", "docs/a.md")
+    assert found is not None
+    assert found.sha == third
+    assert found.subject == "docs: a v2"
+    assert found.author == "alice" and found.author_email == "alice@example.test"
+    assert found.date.tzinfo is not None
+    assert found == next(c for c in alice.commits("HEAD") if c.sha == third)
+
+    # Reachability: from an older revision the older edit is the answer.
+    older = alice.last_commit_for_path(second, "docs/a.md")
+    assert older is not None and older.sha == first
+    assert alice.last_commit_for_path(git_world.initial_sha, "docs/a.md") is None
+    assert alice.last_commit_for_path("HEAD", "missing.md") is None
+    root = alice.last_commit_for_path("HEAD", "README.md")
+    assert root is not None and root.sha == git_world.initial_sha
+
+
+def test_last_commit_for_path_is_literal_and_repo_relative(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    star = git_world.commit_file(alice, "docs/x.md", "x\n", "docs: x")
+    # A glob would match docs/x.md; the path is taken literally, so it matches nothing.
+    assert alice.last_commit_for_path("HEAD", "docs/*.md") is None
+    # From a subdirectory the path is still repository-relative.
+    sub = Git(alice.cwd / "docs")
+    found = sub.last_commit_for_path("HEAD", "docs/x.md")
+    assert found is not None and found.sha == star
+
+
+def test_last_commit_for_path_skips_merges(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    base = git_world.initial_sha
+    alice.checkout("side", create_from=base)
+    edit = git_world.commit_file(alice, "docs/a.md", "side\n", "docs: a on side")
+    alice.checkout("main")
+    git_world.commit_file(alice, "src/m.py", "m\n", "feat: main")
+    alice.run("merge", "--no-ff", "--no-edit", "side")
+    found = alice.last_commit_for_path("HEAD", "docs/a.md")
+    assert found is not None and found.sha == edit
+
+
+def test_last_commit_for_path_first_parent_returns_the_merge(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    base = git_world.initial_sha
+    alice.checkout("side", create_from=base)
+    edit = git_world.commit_file(alice, "docs/a.md", "side\n", "docs: a on side")
+    alice.checkout("main")
+    git_world.commit_file(alice, "src/m.py", "m\n", "feat: main")
+    alice.run("merge", "--no-ff", "--no-edit", "side")
+    merge = alice.rev_parse("HEAD")
+    git_world.commit_file(alice, "src/n.py", "n\n", "feat: after")
+
+    found = alice.last_commit_for_path("HEAD", "docs/a.md", first_parent=True)
+    assert found is not None and found.sha == merge
+    # Without the option the side-branch edit is still the answer.
+    plain = alice.last_commit_for_path("HEAD", "docs/a.md")
+    assert plain is not None and plain.sha == edit
+    # From the side branch the edit is on the first-parent line itself.
+    side = alice.last_commit_for_path("side", "docs/a.md", first_parent=True)
+    assert side is not None and side.sha == edit
+    # A path edited directly on the line: the edit itself, as without the option.
+    direct = git_world.commit_file(alice, "docs/b.md", "b\n", "docs: b")
+    found_b = alice.last_commit_for_path("HEAD", "docs/b.md", first_parent=True)
+    assert found_b is not None and found_b.sha == direct
+    assert alice.last_commit_for_path("HEAD", "missing.md", first_parent=True) is None
+
+
+def test_last_commit_for_path_first_parent_ignores_main_merged_into_side(
+    git_world: GitWorld,
+) -> None:
+    # main is merged into the side branch (which does not touch the path), then the side
+    # branch is merged back: the answer is the commit on main that edited the path.
+    alice = git_world.clone("alice")
+    edit = git_world.commit_file(alice, "docs/a.md", "main\n", "docs: a on main")
+    alice.checkout("side", create_from=git_world.initial_sha)
+    git_world.commit_file(alice, "src/s.py", "s\n", "feat: side")
+    alice.run("merge", "--no-ff", "--no-edit", "main")
+    alice.checkout("main")
+    alice.run("merge", "--no-ff", "--no-edit", "side")
+    found = alice.last_commit_for_path("HEAD", "docs/a.md", first_parent=True)
+    assert found is not None and found.sha == edit
+
+
+def test_last_commit_for_path_unknown_rev_raises(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    with pytest.raises(GitError):
+        alice.last_commit_for_path("refs/heads/nope", "README.md")
+
+
 # Windows file names cannot hold control characters, ``"`` or ``*`` (ADR 0021).
 WINDOWS = sys.platform == "win32"
 

@@ -1,7 +1,8 @@
 """The data model behind ``forge status`` (spec §11.3, ADR 0010).
 
 :func:`build_status` reads one snapshot and builds the six sections (Me, Team, Queue,
-Blocked, Milestone, Health) as a :class:`StatusReport`. It is read-only: it lists GitHub
+Blocked, Milestone, Health) as a :class:`StatusReport`, plus the Lead section
+(:mod:`forge.core.lead`) when the caller is a lead. It is read-only: it lists GitHub
 data and fetches the default branch and the ``task/*`` branches, exactly as ``forge next``
 does (:func:`forge.core.claim.read_task_state`), but never pushes or writes to GitHub.
 Every task status is derived (ADR 0008), never read from labels, and every claim's last
@@ -36,8 +37,17 @@ from forge.core.errors import ForgeError
 from forge.core.git import Git
 from forge.core.github import CiStatus, GitHubClient, GitHubError, Issue, PullRequest
 from forge.core.graph import GraphCycleError, TaskGraph, natural_key
+from forge.core.lead import (
+    LEAD_SECTION,
+    LeadInputs,
+    LeadSection,
+    MilestoneProgress,
+    build_lead_section,
+    is_lead_login,
+)
 from forge.core.lease import ClaimInfo, format_time, stale_at
 from forge.core.models import Drift, Violation, check_profile, preset_drift
+from forge.core.plan import Roadmap
 from forge.core.presets import Preset
 from forge.core.profile import AgentProfile, Profile
 from forge.core.refresh import TaskRecord, check_full_history
@@ -53,11 +63,14 @@ from forge.core.tasks import (
     managed_label_prefixes,
     parse_body,
 )
+from forge.core.team import Team
 from forge.core.workspace import TaskLocation, find_current_task
 from forge.core.zones import ZONES_PATH, ZonesConfig
 
 SECTIONS: tuple[str, ...] = ("me", "team", "queue", "blocked", "milestone", "health")
-"""Every section, in report order. ``--me`` keeps :data:`ME_SECTIONS` only."""
+"""The sections every full report has, in report order. ``--me`` keeps :data:`ME_SECTIONS`
+only. The Lead section (:data:`~forge.core.lead.LEAD_SECTION`) follows them when the caller is a
+lead (never with ``--me``)."""
 
 ME_SECTIONS: tuple[str, ...] = ("me", "queue")
 
@@ -101,7 +114,9 @@ class StatusContext:
     not be loaded (no drift, every zone counts as unknown). ``presets`` are the shipped
     presets (:func:`forge.core.presets.load_presets`). ``cwd`` locates the current task
     (default: ``git.cwd``); ``repo_root`` is where spec files are read (default: the git
-    root). ``clock`` is called once per report.
+    root). ``clock`` is called once per report. ``team`` and ``roadmap`` are
+    ``.forge/team.yml`` and ``plans/roadmap.yml`` (``None`` when missing or invalid); they
+    decide whether the caller is a lead and feed the Lead section.
     """
 
     config: ForgeConfig
@@ -116,6 +131,8 @@ class StatusContext:
     cwd: Path | None = None
     repo_root: Path | None = None
     cli_version: str = __version__
+    team: Team | None = None
+    roadmap: Roadmap | None = None
 
     def now(self) -> datetime:
         """Current time from :attr:`clock`, as an aware UTC datetime."""
@@ -673,7 +690,8 @@ class IssueProblem:
 
 @dataclass(frozen=True)
 class Proposal:
-    """An open issue labeled ``status:proposed``. ``task`` is its task id when it has one."""
+    """An open issue labeled ``status:proposed``. ``task`` is its task id when it has one;
+    ``milestone`` is the issue's GitHub milestone title (``None`` without one)."""
 
     issue: int
     title: str
@@ -681,6 +699,7 @@ class Proposal:
     url: str
     task: str | None
     forge_task: bool
+    milestone: str | None
 
     def to_data(self) -> dict[str, Any]:
         """JSON form."""
@@ -691,6 +710,7 @@ class Proposal:
             "url": self.url,
             "task": self.task,
             "forge_task": self.forge_task,
+            "milestone": self.milestone,
         }
 
 
@@ -746,7 +766,8 @@ class StatusReport:
     """The whole ``forge status`` report.
 
     ``sections`` names the sections produced; the others are ``None``. ``milestone`` may be
-    ``None`` while listed in ``sections``, when no milestone could be picked. ``warnings``
+    ``None`` while listed in ``sections``, when no milestone could be picked. ``lead`` is
+    ``None`` (and ``"lead"`` not in ``sections``) unless the caller is a lead. ``warnings``
     never change the exit code (ADR 0010).
     """
 
@@ -759,6 +780,7 @@ class StatusReport:
     blocked: BlockedSection | None = None
     milestone: MilestoneSection | None = None
     health: HealthSection | None = None
+    lead: LeadSection | None = None
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     def to_data(self) -> dict[str, Any]:
@@ -777,6 +799,7 @@ class StatusReport:
             "blocked": dump(self.blocked),
             "milestone": dump(self.milestone),
             "health": dump(self.health),
+            "lead": dump(self.lead),
             "warnings": list(self.warnings),
         }
 
@@ -897,12 +920,16 @@ def build_status(ctx: StatusContext, opts: StatusOptions | None = None) -> Statu
     sections = ME_SECTIONS if options.me_only else SECTIONS
     me = _me(run, login_source)
     queue = _queue(run)
-    team = blocked = milestone = health = None
+    team = blocked = milestone = health = lead = None
     if not options.me_only:
         team = _team(run)
         blocked = _blocked(run)
         milestone = _milestone(run, me.current)
-        health = _health(run, version)
+        proposals = _proposals(ctx.github)
+        health = _health(run, version, proposals)
+        lead = _lead(run, proposals)
+        if lead is not None:
+            sections = (*sections, LEAD_SECTION)
     return StatusReport(
         generated_at=now,
         options=options,
@@ -913,6 +940,7 @@ def build_status(ctx: StatusContext, opts: StatusOptions | None = None) -> Statu
         blocked=blocked,
         milestone=milestone,
         health=health,
+        lead=lead,
         warnings=tuple(dict.fromkeys(warnings)),
     )
 
@@ -1200,10 +1228,14 @@ def _queue(run: _Run) -> QueueSection:
 # --------------------------------------------------------------------------- Blocked
 
 
+def _conflicts(views: Iterable[TaskView]) -> tuple[TaskRef, ...]:
+    """Open tasks labeled ``blocked:conflict`` among ``views``, in the given order."""
+    return tuple(_view_ref(v) for v in views if has_label(v.record.issue.labels, BLOCKED_CONFLICT))
+
+
 def _blocked(run: _Run) -> BlockedSection:
     first = run.first_by_id()
     by_deps: list[BlockedTask] = []
-    by_conflict: list[TaskRef] = []
     for view in run.scoped_views():
         if view.status is Status.BLOCKED:
             waiting: list[Dependency] = []
@@ -1222,9 +1254,7 @@ def _blocked(run: _Run) -> BlockedSection:
                 )
                 waiting.append(Dependency(dep, rec.issue.number, status))
             by_deps.append(BlockedTask(_view_ref(view), tuple(waiting)))
-        if has_label(view.record.issue.labels, BLOCKED_CONFLICT):
-            by_conflict.append(_view_ref(view))
-    return BlockedSection(tuple(by_deps), tuple(by_conflict))
+    return BlockedSection(tuple(by_deps), _conflicts(run.scoped_views()))
 
 
 # --------------------------------------------------------------------------- Milestone
@@ -1248,12 +1278,7 @@ def _milestone(run: _Run, current: CurrentTaskInfo | None) -> MilestoneSection |
     records = [r for r in run.gh.records if task_milestone(r) == title]
     if not records:
         run.warnings.append(f"milestone {title} has no Forge tasks")
-    dropped = [
-        r for r in records if r.issue.state == "closed" and _closed_status(r.issue) == DROPPED
-    ]
-    proposed = [r for r in records if _status_of(run, r) == Status.PROPOSED.value]
-    excluded = {r.issue.number for r in [*dropped, *proposed]}
-    counted = [r for r in records if r.issue.number not in excluded]
+    dropped, proposed, counted = _split(run, records)
     statuses: Counter[str] = Counter()
     done_ids: set[str] = set()
     for rec in counted:
@@ -1274,6 +1299,33 @@ def _milestone(run: _Run, current: CurrentTaskInfo | None) -> MilestoneSection |
         waves=_waves(run, title, counted, done_ids),
         acs=_acs(run, records, counted, done_ids),
     )
+
+
+def _split(
+    run: _Run, records: Sequence[TaskRecord]
+) -> tuple[list[TaskRecord], list[TaskRecord], list[TaskRecord]]:
+    """Split a milestone's records into dropped, proposed and counted tasks (ADR 0010)."""
+    dropped = [
+        r for r in records if r.issue.state == "closed" and _closed_status(r.issue) == DROPPED
+    ]
+    proposed = [r for r in records if _status_of(run, r) == Status.PROPOSED.value]
+    excluded = {r.issue.number for r in [*dropped, *proposed]}
+    counted = [r for r in records if r.issue.number not in excluded]
+    return dropped, proposed, counted
+
+
+def _progress(run: _Run) -> dict[str, MilestoneProgress]:
+    """Done/total of every milestone with counted tasks, counted as the Milestone section."""
+    by_milestone: dict[str, list[TaskRecord]] = {}
+    for rec in run.gh.records:
+        by_milestone.setdefault(task_milestone(rec), []).append(rec)
+    progress: dict[str, MilestoneProgress] = {}
+    for title, records in by_milestone.items():
+        counted = _split(run, records)[2]
+        if counted:
+            done = sum(1 for r in counted if _status_of(run, r) == Status.DONE.value)
+            progress[title] = MilestoneProgress(done, len(counted))
+    return progress
 
 
 def _status_of(run: _Run, record: TaskRecord) -> str:
@@ -1364,7 +1416,7 @@ def _acs(
 # --------------------------------------------------------------------------- Health
 
 
-def _health(run: _Run, version: VersionHealth) -> HealthSection:
+def _health(run: _Run, version: VersionHealth, proposals: tuple[Proposal, ...]) -> HealthSection:
     ctx = run.ctx
     violations: tuple[Violation, ...] = ()
     drifts: tuple[Drift, ...] = ()
@@ -1383,7 +1435,7 @@ def _health(run: _Run, version: VersionHealth) -> HealthSection:
         presets=drifts,
         unknown_labels=_unknown_labels(open_tasks),
         without_metadata=_without_metadata(open_tasks),
-        proposals=_proposals(ctx.github),
+        proposals=proposals,
     )
 
 
@@ -1414,6 +1466,62 @@ def _without_metadata(issues: Iterable[Issue]) -> tuple[IssueProblem, ...]:
     return tuple(problems)
 
 
+# --------------------------------------------------------------------------- Lead
+
+
+def _lead(run: _Run, proposals: tuple[Proposal, ...]) -> LeadSection | None:
+    """The Lead section (:mod:`forge.core.lead`), unscoped by ``--milestone``; no GitHub call."""
+    ctx = run.ctx
+    if not is_lead_login(run.login, ctx.team, ctx.roadmap):
+        return None
+    inputs = LeadInputs(
+        login=run.login,
+        team=ctx.team,
+        roadmap=ctx.roadmap,
+        config=ctx.config,
+        progress=_progress(run),
+        planned_milestones=_planned_milestones(run),
+        open_task_milestones=_open_task_milestones(run.gh.issues),
+        open_milestones=run.gh.open_milestones,
+        pulls=run.gh.pulls,
+        proposals=proposals,
+        conflicts=_conflicts(v for _, v in sorted(run.views.items())),
+        repo_root=ctx.repo_root if ctx.repo_root is not None else ctx.git.root(),
+        git=ctx.git,
+        zones=ctx.zones,
+        default_sha=run.default_sha,
+    )
+    return build_lead_section(inputs, run.warnings)
+
+
+def _planned_milestones(run: _Run) -> set[str]:
+    """Milestones with a ``forge:task`` issue (valid block or not) that is neither dropped
+    (closed as not planned) nor labeled ``status:proposed``.
+
+    An issue's milestone is its GitHub milestone, else the id prefix of its block.
+    """
+    meta_milestone = {r.issue.number: r.meta.milestone for r in run.gh.records}
+    planned: set[str] = set()
+    for issue in run.gh.issues:
+        if issue.state == "closed" and _closed_status(issue) == DROPPED:
+            continue
+        if has_label(issue.labels, Status.PROPOSED.label):
+            continue
+        milestone = issue.milestone or meta_milestone.get(issue.number)
+        if milestone:
+            planned.add(milestone)
+    return planned
+
+
+def _open_task_milestones(issues: Iterable[Issue]) -> set[str]:
+    """GitHub milestones with an open ``forge:task`` issue, valid block or not.
+
+    Mirrors the open-tasks check of :func:`forge.core.release.run_release`, which lists open
+    ``forge:task`` issues by GitHub milestone and refuses to release while there is one.
+    """
+    return {i.milestone for i in issues if i.state == "open" and i.milestone is not None}
+
+
 def _proposals(github: GitHubClient) -> tuple[Proposal, ...]:
     proposals: list[Proposal] = []
     for issue in sorted(
@@ -1431,12 +1539,14 @@ def _proposals(github: GitHubClient) -> tuple[Proposal, ...]:
                 url=issue.url,
                 task=None if meta is None else meta.id,
                 forge_task=has_label(issue.labels, FORGE_TASK_LABEL),
+                milestone=issue.milestone,
             )
         )
     return tuple(proposals)
 
 
 __all__ = [
+    "LEAD_SECTION",
     "ME_SECTIONS",
     "SECTIONS",
     "AcCoverage",
@@ -1453,6 +1563,7 @@ __all__ = [
     "InProgressTask",
     "IssueProblem",
     "LabelUse",
+    "LeadSection",
     "MeSection",
     "MilestoneSection",
     "MyTask",

@@ -390,3 +390,169 @@ def test_human_output_shows_the_delegation_of_the_current_task(full: Path) -> No
 )
 def test_delegation_line(delegation: dict[str, Any], line: str) -> None:
     assert _delegation({"subagent": "forge-implementer", **delegation}) == line
+
+
+# --------------------------------------------------------------------------- Lead section
+
+TEAM_LEAD = """\
+members:
+  - github: alice
+    roles: [dev, lead]
+  - github: bob
+    roles: [dev]
+"""
+
+ROADMAP = """\
+milestones:
+  - id: M1
+    title: Core
+  - id: M3
+    title: Payments
+    lead: carol
+    specs: [specs/m3/pay.md]
+"""
+
+
+def write_lead_files(
+    repo: Path, team: str | None = TEAM_LEAD, roadmap: str | None = ROADMAP
+) -> None:
+    if team is not None:
+        (repo / ".forge" / "team.yml").write_text(team)
+    if roadmap is not None:
+        (repo / "plans").mkdir(exist_ok=True)
+        (repo / "plans" / "roadmap.yml").write_text(roadmap)
+    config = (repo / ".forge" / "config.yml").read_text()
+    (repo / ".forge" / "config.yml").write_text(
+        config + "planning:\n  next_milestone_threshold: 0.1\n"
+    )
+
+
+def test_json_lead_section_for_a_lead(full: Path) -> None:
+    write_lead_files(full)
+    code, env = status_json(full)
+    assert code == 0
+    data = env["data"]
+    assert data["sections"] == [*SECTIONS, "lead"]
+    lead = data["lead"]
+    assert set(lead) == {"login", "threshold", "items"}
+    assert (lead["login"], lead["threshold"]) == ("alice", 0.1)
+    assert [i["kind"] for i in lead["items"]] == [
+        "escalations",
+        "proposals",
+        "spec_not_ready",
+        "plan_next",
+    ]
+    for item in lead["items"]:
+        assert set(item) == {"kind", "milestone", "owner", "summary", "command", "details"}
+    assert lead["items"][-1]["owner"] == "carol"
+    # --me drops it
+    _, env = status_json(full, "--me")
+    assert env["data"]["lead"] is None and "lead" not in env["data"]["sections"]
+
+
+def test_json_lead_is_null_for_a_non_lead(full: Path) -> None:
+    write_lead_files(full, team=TEAM_LEAD.replace("[dev, lead]", "[dev]"))
+    code, env = status_json(full)
+    assert code == 0
+    assert env["data"]["lead"] is None
+    assert env["data"]["sections"] == list(SECTIONS)
+
+
+@pytest.mark.parametrize(
+    ("team", "roadmap", "warning"),
+    [
+        ("members: [\n", ROADMAP, "team.yml not used:"),
+        (TEAM_LEAD, "milestones: 3\n", "plans/roadmap.yml not used:"),
+    ],
+    ids=["team", "roadmap"],
+)
+def test_invalid_team_or_roadmap_is_a_warning(
+    full: Path, team: str, roadmap: str, warning: str
+) -> None:
+    write_lead_files(full, team=team, roadmap=roadmap)
+    code, env = status_json(full)
+    assert code == 0 and env["ok"] is True
+    assert any(w.startswith(warning) for w in warnings_of(env))
+    lead = env["data"]["lead"]
+    if warning.startswith("team"):
+        assert lead is None  # alice leads nothing in the roadmap
+    else:
+        assert lead is not None and "plan_next" not in [i["kind"] for i in lead["items"]]
+
+
+def test_human_output_lead_section(full: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
+    write_lead_files(full)
+    result = runner.invoke(app, ["--repo", str(full), "status"])
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    assert out.index("Health") < out.index("Lead  alice · 4 to do")
+    lead = out[out.index("Lead  alice") :]
+    assert "1. 1 task(s) blocked by a conflict: #8 M1-T08" in lead
+    assert "2. 1 proposal(s) waiting for M1: #14\n" in lead  # M1 has no roadmap lead
+    assert "-> /forge-plan M1 --update" in lead
+    assert "4. M1 is 10% done (1/10): time to plan M3 (lead: carol)\n" in lead
+    assert "-> /forge-plan M3" in lead
+    assert lead.index("4. M1 is 10%") < lead.index("-> /forge-plan M3")
+    assert max(len(line) for line in lead.splitlines()) <= 80
+
+
+def test_human_output_lead_owner_only_when_another_lead(full: Path) -> None:
+    write_lead_files(full, roadmap=ROADMAP.replace("title: Core", "title: Core\n    lead: ALICE"))
+    result = runner.invoke(app, ["--repo", str(full), "status"])
+    assert result.exit_code == 0, result.output
+    lead = result.stdout[result.stdout.index("Lead  alice") :]
+    # the caller's own item (case-insensitive) and an item without owner: no suffix
+    assert "2. 1 proposal(s) waiting for M1: #14\n" in lead
+    assert "1. 1 task(s) blocked by a conflict: #8 M1-T08; decide who resolves each\n" in lead
+    assert "(lead: ALICE)" not in lead and "(lead: alice)" not in lead
+    # another lead's item
+    assert "time to plan M3 (lead: carol)\n" in lead
+    # JSON keeps the owner as data, without the suffix
+    _, env = status_json(full)
+    items = env["data"]["lead"]["items"]
+    assert [i["owner"] for i in items] == [None, "ALICE", "carol", "carol"]
+    assert all("(lead:" not in i["summary"] for i in items)
+
+
+def test_me_does_not_load_team_or_roadmap(full: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_lead_files(full, team="members: [\n", roadmap="milestones: 3\n")
+    _, env = status_json(full)
+    warnings = warnings_of(env)
+    assert any(w.startswith("team.yml not used:") for w in warnings)
+    assert any(w.startswith("plans/roadmap.yml not used:") for w in warnings)
+    code, env = status_json(full, "--me")
+    assert code == 0 and env["ok"] is True
+    assert not any("team.yml" in w or "roadmap.yml" in w for w in warnings_of(env))
+
+    def never(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("loaded with --me")
+
+    monkeypatch.setattr(_claims, "try_load_team", never)
+    monkeypatch.setattr(_claims, "try_load_roadmap", never)
+    code, env = status_json(full, "--me")
+    assert code == 0 and env["data"]["lead"] is None
+
+
+def test_human_output_lead_with_nothing_waiting(
+    seeder: Seeder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seeder.task("M1-T01", ["api"])
+    repo = install(seeder, monkeypatch, tmp_path, profile=PROFILE)
+    write_lead_files(repo, roadmap=None)
+    result = runner.invoke(app, ["--repo", str(repo), "status"])
+    assert result.exit_code == 0, result.output
+    assert "Lead  alice · 0 to do\n  ✓ nothing is waiting for you" in result.stdout
+
+
+def test_human_output_lead_never_interprets_markup(
+    seeder: Seeder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seeder.milestone("M1")
+    seeder.as_user("bob").create_pull("arch: M2 [bold red]x[/]", "", "arch/m2", "main")
+    seeder.as_user("bob").create_issue("[link=http://x]y[/link]", "x", labels=["status:proposed"])
+    repo = install(seeder, monkeypatch, tmp_path, profile=PROFILE)
+    write_lead_files(repo, roadmap=None)
+    result = runner.invoke(app, ["--repo", str(repo), "status"])
+    assert result.exit_code == 0, result.output
+    assert "`arch: M2 [bold red]x[/]` is open" in result.stdout

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Lead view and architecture drift** (ADR 0024):
+  - **Lead section in `forge status`**: shown only to leads (role `lead` in `team.yml`, or a milestone's `lead` in `roadmap.yml`), as the last section. It lists the lead's chores in the order to handle them, each with the command to run when there is one: escalations, open `arch:` and `plan:` PRs, proposals per milestone (`/forge-plan <M> --update`), milestones ready to release (no open task issue left), and what the milestone to prepare still needs (specs, architecture, architecture drift, plan). That milestone is the first roadmap milestone not planned yet: shown from the start for the first milestone, and for the others once the previous one reaches the threshold. Numbered items, with each command on a `->` line. Read-only, no extra GitHub API call. Omitted with `--me`. JSON: `data.lead` (`null` for non-leads and with `--me`). `health.proposals` and `blocked.by_conflict` do not move; `health.proposals[]` entries gain a `milestone` key.
+  - **`forge arch drift status [MILESTONE]`**: for each `docs/architecture/M<n>.md`, the components with commits on the default branch since the last change to the file entered it (first-parent history, so merging the `arch:` PR resets it with squash merges and merge commits alike). Contract zones and merge commits do not count. No GitHub: it fetches the default branch, or warns and uses the local one when offline. A signal to re-check with `/forge-architect <M> --update`, not a verdict; the text view prints that command for one stale milestone. Exits 0, 1 and 5.
+  - **`planning.next_milestone_threshold`** in `.forge/config.yml`: the share of a milestone's tasks that must be done before the Lead section says to prepare the next milestone. A number above 0 and at most 1; default `0.7`. `forge init` writes it.
+  - **`/forge-status` prompt**: for a lead, presents the Lead section first, in order, with each command, and never runs them. It can call `forge arch drift status` when the lead asks why an architecture is flagged.
+  - **`/forge-architect --update` prompt**: runs `forge arch drift status <M> --json` first and uses the components and files it lists as the starting list of code to re-read.
+  - **Guide**: [A day as a lead](docs/guides/lead-day.md), with simple use cases. The project template `docs/forge/roles.md` gains a "Your day as a lead" block, and `faq.md` a question on an architecture that "may be outdated". Existing projects can copy both into their own files.
+- **Compatibility**: these features are released as Forge 0.3.0. Forge rejects unknown config keys, so a project that sets `planning.next_milestone_threshold` must raise `forge_version` (for example `">=0.3,<0.4"`) in the same PR. Projects that do not set it are unaffected. Existing projects get the updated `status.md` and `architect.md` prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`.
+
 ### Changed
 
 - **Project docs**: `docs/forge/onboarding.md` gains a section for a lead who joins a project that already uses Forge: install, `forge setup`, check `team.yml`, and skip `forge init` and `/forge-configure`. The first-lead section is renamed to say it runs once. `roles.md` points to it. Existing projects get it by copying the section, or with `forge init --force` on these two files only.

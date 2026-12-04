@@ -17,6 +17,8 @@ Every command below runs in your agent as `/forge-<name>` in Claude Code or `$fo
 | 7. Build | developers run `/forge-next` | merged task PRs |
 | 8. Release | `/forge-release M1` | release PR, tag, GitHub release |
 
+**Day to day**, run `/forge-status` and read its Lead section, top to bottom. It lists what is waiting for you (escalations, `arch:` and `plan:` PRs to review, proposals, a milestone to release, and the next milestone to prepare) with the command to run when there is one. Only leads see it. [A day as a lead](lead-day.md) walks through it with simple use cases.
+
 ## 1. Set up the project
 
 Steps 1–3 set up the project. One lead does them, once, in a clone of the product repository. Step 4 is for every lead's machine.
@@ -45,12 +47,15 @@ Good zones make the later steps work. Cut zones along the lines you want paralle
 
 ```yaml
 planning:
-  architecture: required       # required | optional
+  architecture: required          # required | optional
+  next_milestone_threshold: 0.7   # above 0, at most 1. Default 0.7.
 models:
   min_tier_for: {reviewer: strong, plan: strong, architecture: strong}
 ```
 
 `forge init` writes `required`. See section 4 for what `required` and `optional` mean, and what existing projects get.
+
+`next_milestone_threshold` is the share of a milestone's tasks that must be done before the Lead section of `forge status` tells you to prepare the next milestone. A missing key means `0.7`. The key is understood by Forge 0.3.0 and newer: Forge rejects config keys it does not know, so raise `forge_version` (for example `">=0.3,<0.4"`) in the same PR that adds the key. See [ADR 0024](../decisions/0024-lead-view-and-architecture-drift.md).
 
 ## 2. Specs
 
@@ -64,7 +69,7 @@ Write the whole project description in one Markdown file. Then run `/forge-plan 
 
 The agent asks questions, proposes milestones as demoable vertical slices, splits the document into one spec per milestone and opens the PR `plan: roadmap`. The roadmap is `plans/roadmap.yml`. Review it like code and merge it.
 
-Plan milestone N+1 in detail when milestone N is about 70% done.
+Plan milestone N+1 in detail when milestone N is about 70% done (`planning.next_milestone_threshold`). The Lead section of `forge status` tells you when, and lists what is missing first: specs, architecture, plan. For the first milestone of the roadmap it does so as soon as the roadmap is merged.
 
 ## 4. Milestone architecture
 
@@ -147,6 +152,28 @@ A project that upgrades gets the new templates by running `forge init` again. It
 ### Update an architecture
 
 Run `/forge-architect M1 --update` when the specs or the code changed. The agent edits only what moved, and reports which plan tasks the change affects. Then run `/forge-plan M1 --update` if the plan must follow.
+
+#### Architecture drift
+
+While M1 is built, the architecture you already wrote for M2 can go out of date: the code under its components keeps changing. Forge measures this as **architecture drift**. It is not the task drift of the Me section and the radar, which counts upstream commits on a task's zones.
+
+```bash
+forge arch drift status        # every docs/architecture/M<n>.md
+forge arch drift status M2     # one milestone
+```
+
+For each file it lists the components that had commits on the default branch since the file last changed:
+
+- **Components**: those declared in `<M>.md`, plus the producers and consumers of its interfaces (resolved through `overview.md`).
+- **Files that count**: a path in one of the component's zones and in no contract zone. Contract zones are already guarded by plan validation and sync escalation.
+- **Commits**: merge commits are excluded, so with squash merges one commit is one PR.
+- **Baseline**: the commit through which the last change to `<M>.md` entered the default branch (first-parent history): the squash commit, or the merge commit of the `arch:` PR with merge commits. So merging the `arch:` PR resets it in both workflows. A file not yet on the default branch (an open `arch:` PR) is reported as not committed, not as stale.
+
+It needs no GitHub. It fetches the default branch; offline, it warns and uses your local `origin/<default>`. Exit `0` when computed (stale or not, also with no architecture files), `1` for a missing or invalid `zones.yml` or a named milestone with no file, `5` when there is no `.forge/config.yml` or no default-branch ref.
+
+With one milestone given and stale, the text output ends with the command to run: `-> /forge-architect <M> --update` for a `ready` file, `-> /forge-architect <M>` for a `draft`. With no milestone given, a footer reminds you that commits are expected under the milestone being built, and that a milestone not planned yet should be re-checked with `/forge-architect <M> --update`.
+
+How to read it: "these components moved", not "the design is wrong". Architecture drift is normal for the milestone under development; it matters for milestones not planned yet. `/forge-architect <M> --update` decides, with you, whether the design must change: it starts from this list. You rarely need to run the command yourself: when the next milestone is due, the Lead section of `forge status` shows its architecture drift as an item with `/forge-architect <N> --update`. See [A day as a lead](lead-day.md#when-the-architecture-may-be-outdated).
 
 ## 5. Task plan
 
@@ -281,9 +308,10 @@ The architecture is not a runtime sandbox. It is enforced in three places, each 
 | The reviewer | `/forge-review` and the `reviewer` subagent read the task's entry in `plans/<M>.yml` and `docs/architecture/` and check that the change stays inside the task's component and respects the interfaces it implements and uses. | It is a judgment, made by an agent and a human. |
 
 What is not enforced:
-- no CI job runs `forge arch validate` (the workflows are unchanged);
+- no CI job runs `forge arch validate` or `forge arch drift status` (the workflows are unchanged);
 - the architecture is not re-checked when it changes after the plan was applied;
-- no hook blocks a developer from editing a file outside the component.
+- no hook blocks a developer from editing a file outside the component;
+- architecture drift is a signal only: it blocks nothing, and nothing updates the architecture unless you run `/forge-architect <M> --update`.
 
 ## Where things live
 
@@ -317,3 +345,5 @@ Task state itself lives on GitHub: issues, milestones, labels, branches `task/<n
 - [ADR 0019](../decisions/0019-milestone-architecture.md) for the architecture.
 - [ADR 0020](../decisions/0020-multi-agent-planning.md) for multi-agent planning.
 - [ADR 0018](../decisions/0018-guided-project-configuration.md) for `/forge-configure`.
+- [ADR 0024](../decisions/0024-lead-view-and-architecture-drift.md) for the Lead section of `forge status` and architecture drift.
+- [A day as a lead](lead-day.md) for the day-to-day commands, with use cases.

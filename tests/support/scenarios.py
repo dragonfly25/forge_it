@@ -26,6 +26,7 @@ from forge.core.git import Git, Lease, PushResult
 from forge.core.github import CiStatus, GitHubError
 from forge.core.github_fake import FakeGitHub
 from forge.core.lease import LeaseData, render_lease
+from forge.core.plan import Roadmap
 from forge.core.presets import Preset
 from forge.core.profile import AgentProfile, Profile
 from forge.core.refresh import ensure_labels
@@ -41,6 +42,7 @@ from forge.core.tasks import (
     TaskType,
     upsert_block,
 )
+from forge.core.team import Team
 from forge.core.tiers import Tier
 from forge.core.validate import Fields
 from forge.core.zones import Zone, ZonesConfig
@@ -479,6 +481,8 @@ class Seeder:
         cwd: Path | None = None,
         now: datetime = T0,
         github: Any = None,
+        team: Team | None = None,
+        roadmap: Roadmap | None = None,
     ) -> StatusContext:
         self.fake.fake_set_user(user)
         git = self.world.git(user)
@@ -493,6 +497,8 @@ class Seeder:
             clock=Clock(now),
             cwd=cwd,
             cli_version=cli_version,
+            team=team,
+            roadmap=roadmap,
         )
 
 
