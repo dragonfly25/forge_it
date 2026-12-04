@@ -64,12 +64,41 @@ Regenerate adapter files; --check fails on drift (§13).
 forge arch [OPTIONS] COMMAND [ARGS]...
 ```
 
-Validate and split milestone architectures (ADR 0019, ADR 0020).
+Validate and split milestone architectures (ADR 0019, ADR 0020) and show their architecture drift.
 
 Subcommands:
 
+- [`forge arch drift`](#forge-arch-drift)
 - [`forge arch split`](#forge-arch-split)
 - [`forge arch validate`](#forge-arch-validate)
+
+<a id="forge-arch-drift"></a>
+
+### `forge arch drift`
+
+```text
+forge arch drift [OPTIONS] COMMAND [ARGS]...
+```
+
+Architecture drift: code changed under a milestone architecture since it was written (not the task zone drift of the radar).
+
+Subcommands:
+
+- [`forge arch drift status`](#forge-arch-drift-status)
+
+<a id="forge-arch-drift-status"></a>
+
+### `forge arch drift status`
+
+```text
+forge arch drift status [OPTIONS] [milestone]
+```
+
+Show architecture drift: commits under a milestone's components since it changed.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `MILESTONE` | str | no | - | Milestone id, e.g. M2. Default: every docs/architecture/M<n>.md. |
 
 <a id="forge-arch-split"></a>
 

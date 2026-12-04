@@ -82,6 +82,12 @@ A project created before this setting has no `planning` block. A missing block, 
 
 `forge plan assemble` rewrites `plans/<milestone>.yml` in a fixed format and drops YAML comments. Put reasons in the PR body.
 
+## `/forge-status` says an architecture "may be outdated". Is it wrong?
+
+Not necessarily. The Lead section shows this for the next milestone when code under the components of `docs/architecture/<milestone>.md` changed on the default branch since the file was last changed. Changes in contract zones and merge commits do not count. This is called architecture drift. It is not the drift on your task's zones that `/forge-sync` handles.
+
+It means "re-check", not "wrong". To see which components and files moved, run `forge arch drift status <milestone>`. Then run `/forge-architect <milestone> --update`: the agent finds what changed, proposes the smallest set of changes and waits for your go. Merging a change to the file resets the signal. If the design still holds, the signal stays until the file changes.
+
 ## Where is my profile, and does it hold secrets?
 
 Your profile is in `~/.config/forge/profile.yml` (or `$XDG_CONFIG_HOME/forge/profile.yml`). On Windows it is `%APPDATA%\forge\profile.yml`. It maps tiers to models for each of your agents. It holds labels only. Forge never stores credentials. Your tools keep their own logins.

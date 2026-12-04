@@ -37,6 +37,26 @@ A project can have several leads. A lead who joins after the project is set up s
 - **Own the project config**: `.forge/config.yml` (checks, resolvers, model constraints, delegation policy) and `.forge/team.yml`.
 - **Set the delegation policy**: the `delegation` section of `.forge/config.yml` sets the project default and the modes members may choose (`default: auto`, `allowed: [off, auto, on]`). Devs pick their own mode inside it, in their profile or for one task. The lead can raise the tier of `forge-implementer` with `models.min_tier_for: {implementer: strong}`.
 
+### Your day as a lead
+
+Pull the default branch, then run `/forge-status` (`$forge-status` in Codex, `forge status` in a terminal). Read the **Lead** section, at the end of the report, from top to bottom. It lists what is waiting for you, in the order to handle it, with the command to run. Only leads see it: members with the role `lead` in `.forge/team.yml`, and the `lead` of a milestone in `plans/roadmap.yml`.
+
+| The Lead section shows | Run |
+|---|---|
+| Tasks blocked by a conflict | No command: read the issue comments and decide who changes what. |
+| A milestone with every task closed | `/forge-release <milestone>` |
+| An open `arch: <milestone>` PR | No command: review the design and merge it. |
+| Proposals waiting | `/forge-plan <milestone> --update` to accept (a task with `proposal: <issue number>`); close the issue to reject. |
+| Next milestone: specs not ready | No command: answer the open questions, mark them `RESOLVED`, set `status: ready`. |
+| Next milestone: no architecture, or a draft | `/forge-architect <milestone>` |
+| Next milestone: the architecture cannot be read | `forge arch validate <milestone>` |
+| Next milestone: the architecture may be outdated | `/forge-architect <milestone> --update` |
+| A milestone is far enough along: plan the next one | `/forge-plan <milestone>` |
+
+The "next milestone" rows appear once the current milestone has `planning.next_milestone_threshold` of its tasks done (default `0.7`, in `.forge/config.yml`) and the next milestone in `plans/roadmap.yml` has no task issues yet. "May be outdated" means the code under its components changed since `docs/architecture/<milestone>.md` was last changed: re-check it, the design may still hold. `forge arch drift status` shows which components and files moved.
+
+The section only suggests. Nothing is merged, designed, planned or released without you. When it lists nothing, there is nothing waiting: look at the Team, Blocked and Health sections, or let the team work.
+
 ## Who may do what
 
 | Action | Dev | Lead |

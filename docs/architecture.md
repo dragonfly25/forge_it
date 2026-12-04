@@ -64,6 +64,7 @@ Each module defines the Typer function for one command or group. It builds the c
 | `refresh.py` | `forge refresh [--radar]` |
 | `plan.py` | `forge plan validate` (and the `plan` group) |
 | `plan_apply.py` | `forge plan apply` |
+| `arch.py` | `forge arch validate`, `forge arch split` and `forge arch drift status` (the `arch` group and its `drift` subgroup) |
 | `release.py` | `forge release` |
 | `docs.py` | `forge docs [--check]` |
 
@@ -102,6 +103,7 @@ Task model and state:
 | `refresh.py` | `forge refresh`: gather state, plan label changes, apply them. |
 | `radar.py` | `forge refresh --radar`: zone drift and stale-lease comments. |
 | `report.py` | The data model behind `forge status`. |
+| `lead.py` | The Lead section of `forge status`: who is a lead, and the ordered chores with their commands ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
 
 Claims:
 
@@ -133,6 +135,7 @@ Planning:
 | `spec.py` | Spec frontmatter, acceptance criteria, open questions. |
 | `plan.py` | Roadmap and plan models, offline `validate`. |
 | `plan_apply.py` | `forge plan apply`: idempotent issue upsert. |
+| `arch_drift.py` | `forge arch drift status`: the components of each `docs/architecture/<M>.md` with commits on the default branch since the file last changed. Read-only, no GitHub. The Lead section of `forge status` reuses it ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)). |
 
 Project scaffolding and tool files:
 
@@ -210,7 +213,7 @@ How each command uses them:
 |---|---|
 | `next`, `reclaim` | 0 claimed; 3 nothing claimable, attempts exhausted, task not claimable, or a fresh claim; 5 preconditions; 1 other |
 | `heartbeat`, `release-claim` | 0 done; 5 no current task, claim not yours, not live; 1 other |
-| `status` | 0 report; 5 no config, `gh` not logged in, shallow clone, unknown agent; 1 other |
+| `status` | 0 report (for a lead, `data.lead` holds the Lead section; `null` otherwise); 5 no config, `gh` not logged in, shallow clone, unknown agent; 1 other |
 | `task show` | 0 context; errors follow the same rules (5 preconditions, 1 other) |
 | `sync` | 0 pushed or up to date; 2 conflicts, failing checks, hook rejection; 4 escalated; 5 preconditions; 1 other |
 | `escalate` | 0 escalated; 5 no current task; 1 other |
@@ -221,6 +224,7 @@ How each command uses them:
 | `refresh` | 0 done; 5 missing default branch, shallow clone; 1 a GitHub update failed |
 | `plan validate` | 0 valid; 1 errors in the plan; 5 preconditions, tier refusal |
 | `plan apply` | 0 applied or dry run; 1 validation errors or failure; 5 preconditions, tier refusal |
+| `arch drift status` | 0 computed, stale or not (also with no architecture files); 1 `zones.yml` missing or invalid, invalid milestone, or a named milestone with no file; 5 no config, no default-branch ref |
 | `init` | 0 written; 5 existing files would be overwritten (use `--force`); 1 other |
 | `adapters generate` | 0 done or up to date; 1 `--check` found drift; 5 `--local` would write files git does not ignore |
 | `setup` | 0 ok (warnings allowed); 5 a required prerequisite is missing; 1 a setup command failed |
@@ -233,7 +237,7 @@ How each command uses them:
 - Every YAML file loads through `core/validate.py`. `load_yaml_mapping` reads the file and `Fields` reads typed keys: strings, ints, bools, lists, enums. Unknown keys are rejected, with a "did you mean" suggestion.
 - Each loader returns frozen dataclasses: `load_config` (`ForgeConfig`), the team, zones and profile loaders, and the roadmap, plan and spec loaders in `plan.py` and `spec.py`.
 - A problem raises `ConfigError(file, key, problem, fix)`. The text reads `<file>: <key.path>: <problem>`, then `Fix: <fix>`, usually with a YAML example. Exit code 1.
-- `forge_version` is validated as a PEP 440 `SpecifierSet`. `check_cli_version` compares the CLI's base version, so `0.1.0.dev0` satisfies `>=0.1,<0.2` (ADR 0003). Callers decide. `setup`, `status`, `escalate`, `propose`, `plan validate` and `review` without `--submit` warn. `next`, `reclaim`, `sync` (except `--abort`, which only warns), `ship`, `plan apply`, `release` and `review --submit` refuse with exit 5.
+- `forge_version` is validated as a PEP 440 `SpecifierSet`. `check_cli_version` compares the CLI's base version, so `0.1.0.dev0` satisfies `>=0.1,<0.2` (ADR 0003). Callers decide. `setup`, `status`, `escalate`, `propose`, `plan validate`, `arch drift status` and `review` without `--submit` warn. `next`, `reclaim`, `sync` (except `--abort`, which only warns), `ship`, `plan apply`, `release` and `review --submit` refuse with exit 5.
 - The profile is validated on load. `check_profile` reports constraint violations as warnings. It never changes anything.
 
 ## Testing strategy

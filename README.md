@@ -76,6 +76,8 @@ Steps 1–3 set up the project. One lead does them, once. A lead who joins later
 
 Details for each step: [guide for the lead](docs/guides/lead.md).
 
+Day to day, run `/forge-status`. Its Lead section lists what is waiting for you, with the command to run for each item. See [A day as a lead](docs/guides/lead-day.md).
+
 ## Quickstart for developers
 
 1. **Install** Forge (above) and log in with `gh auth login`.
@@ -98,6 +100,7 @@ The agent calls `forge` for you. You can run the commands yourself too, for exam
 ## Documentation
 
 - [docs/guides/lead.md](docs/guides/lead.md): the lead's guide, from setup to release, including the milestone architecture and where files live.
+- [docs/guides/lead-day.md](docs/guides/lead-day.md): the lead's day-to-day guide, with simple use cases: what the Lead section of `/forge-status` shows and which command to run.
 - [docs/guides/developer.md](docs/guides/developer.md): the developer's guide, from `/forge-next` to handoff.
 - [docs/protocol.md](docs/protocol.md): the coordination rules (claims, leases, zones, waves, sync, ship, review, planning, release).
 - [docs/architecture.md](docs/architecture.md): the Forge CLI's module map, JSON envelope, exit codes and how to add a command.

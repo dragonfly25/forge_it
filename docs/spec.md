@@ -203,9 +203,12 @@ planning:
   architecture: required           # required | optional (default when missing: optional)
   max_tasks_per_agent: 10          # tasks per `forge-planner` in `forge plan split` (ADR 0020)
   max_components_per_agent: 3      # components per `forge-arch-writer` in `forge arch split` (ADR 0020)
+  next_milestone_threshold: 0.7    # share of a milestone's tasks done before the lead is told to prepare the next one (ADR 0024)
 ```
 
 Note: the `planning` block and `min_tier_for.architecture` are added by [ADR 0019](decisions/0019-milestone-architecture.md). `forge init` writes `planning.architecture: required`. A config without the block behaves as `optional`.
+
+Note: [ADR 0024](decisions/0024-lead-view-and-architecture-drift.md) adds `planning.next_milestone_threshold`: a number above 0 and at most 1 (an integer `1` is accepted). A missing key or block gives `0.7`. It needs Forge 0.3.0 or newer, because unknown keys are rejected.
 
 ### 6.2 `.forge/team.yml`
 
@@ -426,6 +429,8 @@ milestones:
 
 Produced by the `/plan roadmap` prompt from a full project spec document: the agent asks clarifying questions first, then proposes milestones as **demoable vertical slices**, splits the big document into per-milestone specs, and opens a PR. Rule: milestone N+1 is planned in detail when milestone N is about 70% done.
 
+Note: [ADR 0024](decisions/0024-lead-view-and-architecture-drift.md) makes the share configurable as `planning.next_milestone_threshold` (default `0.7`, §6.1). "Next milestone" is the next one in the list order of `roadmap.yml`. When a milestone reaches the threshold and the next one has no task issues yet, the Lead section of `forge status` (§11.3) lists what is missing to prepare it: specs, then architecture, then plan.
+
 ### 9.3 Task plan: `plans/<milestone>.yml`
 
 ```yaml
@@ -542,6 +547,8 @@ interfaces:
 
 Note: [ADR 0020](decisions/0020-multi-agent-planning.md) gives `/architect` four phases: exploration, structure, detail and review. In the detail phase `forge arch split` divides the components into balanced groups (`planning.max_components_per_agent`), and one `arch-writer` subagent per group writes a fragment. The main session integrates the fragments by hand. There is no `forge arch assemble`.
 
+Note: [ADR 0024](decisions/0024-lead-view-and-architecture-drift.md) adds `forge arch drift status [<M>]` (§16), read-only. For each `<M>.md` it lists the components (declared in `<M>.md`, plus the producers and consumers of its interfaces) that had commits on the default branch since `<M>.md` last changed. A path counts when it matches one of the component's zones and no contract zone. Merge commits are excluded. It needs no GitHub: it fetches the default branch, or warns and uses the local `origin/<default>` when offline. This **architecture drift** is a signal to re-check with `/architect <M> --update`, not a verdict, and is distinct from task drift (§11.3).
+
 ---
 
 ## 10. Sync and conflict management
@@ -603,6 +610,9 @@ Sections:
 - **Blocked**: by dependencies, by `blocked:conflict`.
 - **Milestone**: done/total, waves progress, ACs covered by merged tasks.
 - **Health**: CLI version vs `forge_version`, profile vs `config.models` constraints, newer presets available, unknown labels, issues without metadata, proposals awaiting the lead.
+- **Lead** (leads only, last): the lead's chores in the order to handle them, each with the command to run: escalations, milestones to release, open `arch: <M>` PRs, proposals, and, once a milestone reaches `planning.next_milestone_threshold`, what the next milestone still needs (specs, architecture, architecture drift, plan).
+
+Note: the **Lead** section is added by [ADR 0024](decisions/0024-lead-view-and-architecture-drift.md). The caller is a lead when `team.yml` gives them the role `lead` or `roadmap.yml` names them as a milestone's `lead`. Non-leads get `"lead": null`. It is omitted with `--me`, is not filtered by `--milestone`, is read-only and adds no GitHub API call.
 
 ### 11.4 `forge release <milestone>`
 Lead-only (soft check against `team.yml`/roadmap, warning if not lead). Verifies all tasks closed (or lists open ones and stops), generates a CHANGELOG section from merged PR titles grouped by type, creates tag `v<x.y.z>` (asks or `--version`), closes the GitHub milestone, posts a summary.
@@ -738,6 +748,7 @@ Global options: `--json`, `--agent <id>`, `--repo <path>`, `--verbose`, `--yes`.
 | `forge plan split <M>` | Divide the skeleton into balanced groups for parallel planners; write `.forge/local/plan/<M>/batches.json`; offline ([ADR 0020](decisions/0020-multi-agent-planning.md)) |
 | `forge plan assemble <M>` | Merge the planners' fragments into `plans/<M>.yml`, atomically; offline ([ADR 0020](decisions/0020-multi-agent-planning.md)) |
 | `forge arch split <M>` | Divide the components of `<M>.md` into balanced groups for parallel arch-writers; offline ([ADR 0020](decisions/0020-multi-agent-planning.md)) |
+| `forge arch drift status [<M>]` | List the components of each `<M>.md` with commits on the default branch since the file last changed (§9.7); read-only, no GitHub ([ADR 0024](decisions/0024-lead-view-and-architecture-drift.md)) |
 | `forge release <M> [--version V]` | §11.4 |
 | `forge adapters generate [--check] [--local]` | §13 |
 | `forge docs [--check]` | Generate `docs/forge/commands.md` from CLI help + prompt frontmatter |
