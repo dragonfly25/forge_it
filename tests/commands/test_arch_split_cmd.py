@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 runner = CliRunner()
 
 CONFIG = """\
-forge_version: ">=0.3,<0.4"
+forge_version: ">=0.4,<0.5"
 project:
   name: shop
   default_branch: main
@@ -403,7 +403,7 @@ def test_no_config_exit_5(repo: Path) -> None:
 
 
 def test_version_mismatch_is_a_warning(repo: Path) -> None:
-    (repo / ".forge" / "config.yml").write_text(CONFIG.replace('">=0.3,<0.4"', '">=99"'))
+    (repo / ".forge" / "config.yml").write_text(CONFIG.replace('">=0.4,<0.5"', '">=99"'))
     code, env = envelope(repo, "M1")
     assert code == 0
     assert any(m["level"] == "warning" for m in env["messages"])

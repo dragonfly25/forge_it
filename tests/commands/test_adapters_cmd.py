@@ -18,8 +18,8 @@ VALUES = InitValues(
     project_name="shop",
     repo="acme/shop",
     default_branch="main",
-    forge_version=">=0.3,<0.4",
-    forge_install_ref="v0.3.0",
+    forge_version=">=0.4,<0.5",
+    forge_install_ref="v0.4.0",
     github_login="alice",
 )
 

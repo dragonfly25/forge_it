@@ -30,8 +30,8 @@ VALUES = InitValues(
     project_name="shop",
     repo="acme/shop",
     default_branch="main",
-    forge_version=">=0.3,<0.4",
-    forge_install_ref="v0.3.0",
+    forge_version=">=0.4,<0.5",
+    forge_install_ref="v0.4.0",
     github_login="alice",
 )
 
@@ -50,7 +50,7 @@ def shipped_project(adapters: tuple[str, ...] = ("generic", "claude", "codex")) 
 
 def config(min_tier_for: dict[str, Tier] | None = None) -> ForgeConfig:
     return ForgeConfig(
-        forge_version=SpecifierSet(">=0.3,<0.4"),
+        forge_version=SpecifierSet(">=0.4,<0.5"),
         project=ProjectConfig(name="shop"),
         github=GitHubConfig(repo="acme/shop"),
         models=ModelsConfig(min_tier_for=min_tier_for or {}),

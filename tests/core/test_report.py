@@ -486,12 +486,12 @@ def test_profile_violations_are_reported(seeder: Seeder) -> None:
 
 def test_version_mismatch_is_a_warning(seeder: Seeder) -> None:
     seeder.task("M1-T01", ["api"])
-    report = build_status(seeder.ctx("alice", cli_version="0.3.0"))
+    report = build_status(seeder.ctx("alice", cli_version="0.4.0"))
     data = report.to_data()
-    assert data["health"]["version"] == {"cli": "0.3.0", "required": "<0.2,>=0.1", "ok": False}
+    assert data["health"]["version"] == {"cli": "0.4.0", "required": "<0.2,>=0.1", "ok": False}
     assert any("does not satisfy forge_version" in w for w in report.warnings)
     # also with --me, where Health is omitted
-    me_only = build_status(seeder.ctx("alice", cli_version="0.3.0"), StatusOptions(me_only=True))
+    me_only = build_status(seeder.ctx("alice", cli_version="0.4.0"), StatusOptions(me_only=True))
     assert any("does not satisfy forge_version" in w for w in me_only.warnings)
 
 

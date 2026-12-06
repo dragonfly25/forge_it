@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 runner = CliRunner()
 
 CONFIG = """\
-forge_version: ">=0.3,<0.4"
+forge_version: ">=0.4,<0.5"
 project: {name: shop, default_branch: main}
 github: {repo: acme/shop}
 """

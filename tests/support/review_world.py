@@ -47,7 +47,7 @@ ZONES = ZonesConfig(
 def review_config(min_tier_for: Mapping[str, str] | None = None) -> ForgeConfig:
     """A project config with an optional ``models.min_tier_for``."""
     data: dict[str, Any] = {
-        "forge_version": ">=0.3,<0.4",
+        "forge_version": ">=0.4,<0.5",
         "project": {"name": "shop", "default_branch": "main"},
         "github": {"repo": "acme/shop"},
     }
