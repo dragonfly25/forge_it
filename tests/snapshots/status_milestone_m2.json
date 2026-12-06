@@ -151,7 +151,9 @@
           "db"
         ],
         "resume": false,
-        "reclaim": false
+        "reclaim": false,
+        "stacked": false,
+        "stacked_on": []
       },
       {
         "issue": 13,
@@ -166,7 +168,9 @@
           "docs"
         ],
         "resume": false,
-        "reclaim": false
+        "reclaim": false,
+        "stacked": false,
+        "stacked_on": []
       }
     ]
   },

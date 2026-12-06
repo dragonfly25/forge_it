@@ -478,6 +478,7 @@ def test_task_show_by_ref_and_current(env: Env) -> None:
         assert code == 0, out
         assert out["data"]["task"] == "M1-T01" and out["data"]["issue"]["number"] == n
         assert out["data"]["lease"]["state"] == "live"
+        assert out["data"]["stack_base"] is None
 
     code, out = env.invoke(worktree, "task", "show")
     assert code == 0 and out["data"]["task"] == "M1-T01"
@@ -1060,8 +1061,10 @@ def test_delegation_off_everywhere_equals_v010(env: Env, monkeypatch: pytest.Mon
         *V010_CONTEXT_KEYS[:10],
         "delegation",
         "architecture",
+        "stack_base",
         "warnings",
     ]
+    assert data["context"]["stack_base"] is None  # ADR 0025: not stacked
     assert list(data["current"]) == [*V010_CURRENT_KEYS, "delegation_override"]
     assert data["context"]["delegation"]["mode"] == "off"
     assert all(not m["text"].lower().count("delegation") for m in nxt["messages"])
@@ -1073,8 +1076,10 @@ def test_delegation_off_everywhere_equals_v010(env: Env, monkeypatch: pytest.Mon
         neutral = env.invoke(worktree, "task", "show", "--delegation", "off")
     assert real[0] == neutral[0] == 0
     assert real[1]["messages"] == neutral[1]["messages"]
-    # ADR 0019 adds `architecture`; it is stripped like `delegation` (ADR 0017).
-    new_keys = ("delegation", "architecture")
+    # ADR 0019 adds `architecture` and ADR 0025 `stack_base`; they are stripped like
+    # `delegation` (ADR 0017).
+    assert real[1]["data"]["stack_base"] is None
+    new_keys = ("delegation", "architecture", "stack_base")
     assert _without(real[1]["data"], *new_keys) == _without(neutral[1]["data"], *new_keys)
     assert list(_without(neutral[1]["data"], *new_keys)) == V010_CONTEXT_KEYS
     assert _without(data["context"], *new_keys) == _without(neutral[1]["data"], *new_keys)
@@ -1148,3 +1153,128 @@ def test_override_write_rereads_current_json(env: Env) -> None:
     saved = _current_json(worktree)
     assert saved["claim"] == "f" * 40
     assert saved["delegation_override"] == "on"
+
+
+# --------------------------------------------------------------------------- stacked claims
+
+
+def dep_task(env: Env, task_id: str, deps: tuple[str, ...], zones: tuple[str, ...]) -> int:
+    body = task_body(task_id, zones).replace("depends_on: []", f"depends_on: [{', '.join(deps)}]")
+    assert "depends_on: [" + deps[0] in body
+    issue = env.fake.create_issue(f"[{task_id}] task", body, labels=["forge:task", "status:ready"])
+    return issue.number
+
+
+def put_in_review(env: Env, user: str, task_id: str, path: str) -> tuple[int, int, str]:
+    """``user`` claims ``task_id``, pushes work and opens a PR; returns (issue, pr, tip)."""
+    code, out = env.invoke(env.clone(user), "next", "--task", task_id, user=user)
+    assert code == 0, out
+    n = out["data"]["claimed"]["issue"]
+    worktree = Git(env.worktree(n, user))
+    tip = env.git_world.commit_file(worktree, path, "work\n", "feat: work")
+    assert worktree.push("HEAD", f"refs/heads/task/{n}").ok
+    env.fake.fake_set_user(user)
+    pr = env.fake.create_pull(task_id, f"Closes #{n}", f"task/{n}", "main")
+    return n, pr.number, tip
+
+
+def test_next_stack_claims_on_the_dependency(env: Env) -> None:
+    env.task("M1-T01")
+    dep, _pr, dep_tip = put_in_review(env, "bob", "M1-T01", "src/api/a.py")
+    s = dep_task(env, "M1-T02", ("M1-T01",), ("api",))
+    alice = env.clone("alice")
+
+    code, out = env.invoke(alice, "next")
+    assert code == 3
+    assert out["data"]["excluded"] == {"in_review": 1, "stackable": 1}
+    assert out["data"]["restack"] == []
+    stackable = next(e for e in out["data"]["exclusions"] if e["issue"] == s)
+    assert stackable["reason"] == "stackable" and "--stack" in stackable["detail"]
+
+    code, out = env.invoke(alice, "next", "--stack", "--dry-run")
+    assert code == 0
+    (candidate,) = out["data"]["candidates"]
+    assert candidate["issue"] == s and candidate["stacked"] is True
+    assert candidate["stacked_on"] == [{"issue": dep, "id": "M1-T01"}]
+    human = env.human(alice, "next", "--stack", "--dry-run")
+    assert human.exit_code == 0
+    assert f"stacked on #{dep} M1-T01" in human.stdout
+
+    code, out = env.invoke(alice, "next", "--stack", "--task", "M1-T02")
+    assert code == 0, out
+    claimed = out["data"]["claimed"]
+    assert claimed["issue"] == s and claimed["stacked_on"] == [{"issue": dep, "id": "M1-T01"}]
+    worktree = env.worktree(s)
+    git = Git(worktree)
+    assert git.current_branch() == f"task/{s}"
+    assert git.rev_parse(f"{claimed['claim']}^") == dep_tip
+    assert (worktree / "src/api/a.py").is_file()  # the dependency's work is under mine
+    assert env.sleeps == []
+    assert env.fake.get_issue(s).assignees == ("alice",)
+    base = {"issue": dep, "id": "M1-T01", "branch": f"task/{dep}"}
+    assert claimed["stack_base"] == base
+    assert out["data"]["context"]["stack_base"] == base
+
+    # forge task show exposes the same base (for the agent's self-review diff)
+    code, out = env.invoke(worktree, "task", "show")
+    assert code == 0, out
+    assert out["data"]["stack_base"] == base
+    human = env.human(worktree, "task", "show")
+    assert f"`git diff origin/task/{dep}...HEAD`" in human.stdout
+    code, out = env.invoke(alice, "task", "show", "M1-T01")
+    assert code == 0 and out["data"]["stack_base"] is None  # the dependency is not stacked
+    # a re-run of next --task on my claim reports the base again, computed from the branch
+    code, out = env.invoke(alice, "next", "--task", "M1-T02")
+    assert code == 0, out
+    assert out["data"]["claimed"]["own"] is True
+    assert out["data"]["claimed"]["stack_base"] == base
+
+    # once the dependency's PR is closed unmerged, the base cannot be found: null + warning
+    env.fake.fake_close_pull(_pr)
+    code, out = env.invoke(worktree, "task", "show")
+    assert code == 0 and out["data"]["stack_base"] is None
+    assert any("its base cannot be found" in w for w in out["data"]["warnings"])
+
+
+def test_next_human_view_of_a_stacked_claim(env: Env) -> None:
+    env.task("M1-T01", ("web",))
+    dep, _pr, _tip = put_in_review(env, "bob", "M1-T01", "src/web/a.js")
+    dep_task(env, "M1-T02", ("M1-T01",), ("api",))
+    result = env.human(env.clone("alice"), "next", "--stack")
+    assert result.exit_code == 0, result.output
+    assert f"Stacked on #{dep} M1-T01" in result.stdout
+
+
+def test_next_reports_stacked_prs_to_restack(env: Env) -> None:
+    env.task("M1-T01", ("web",))
+    dep, dep_pr, _tip = put_in_review(env, "bob", "M1-T01", "src/web/a.js")
+    s = dep_task(env, "M1-T02", ("M1-T01",), ("api",))
+    alice = env.clone("alice")
+    assert env.invoke(alice, "next", "--stack")[0] == 0
+    env.fake.fake_set_user("alice")
+    body = f"<!-- forge:stacked-on #{dep} -->\n> **Stacked** on M1-T01.\n\nCloses #{s}\n"
+    pr = env.fake.create_pull("M1-T02", body, f"task/{s}", f"task/{dep}", draft=True)
+    env.fake.fake_merge_pull(dep_pr)
+    env.fake.update_issue(dep, state="closed")
+
+    code, out = env.invoke(alice, "next", "--dry-run")
+    assert code == 3  # nothing to claim; the notice is there anyway
+    worktree = env.worktree(s)
+    assert out["data"]["restack"] == [
+        {"issue": s, "id": "M1-T02", "pr": pr.number, "worktree": str(worktree)}
+    ]
+    infos = [m["text"] for m in out["messages"] if m["level"] == "info"]
+    assert (
+        f"#{pr.number} (M1-T02) was stacked; its dependencies are merged: run `forge sync` "
+        f"then `forge ship` in {worktree}"
+    ) in infos
+
+    human = env.human(alice, "next", "--dry-run")
+    assert f"#{pr.number} M1-T02 (issue #{s})" in human.stdout
+    assert str(worktree) in human.stdout
+
+    # without a local checkout the worktree is unknown
+    Git(alice).run("worktree", "remove", "--force", str(worktree))
+    code, out = env.invoke(alice, "next", "--dry-run")
+    assert out["data"]["restack"][0]["worktree"] is None
+    assert any(f"a checkout of task/{s}" in m["text"] for m in out["messages"])

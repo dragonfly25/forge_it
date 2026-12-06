@@ -1,4 +1,13 @@
-"""``forge sync``: rebase the current task onto the default branch (spec §10, ADR 0011).
+"""``forge sync``: rebase the current task onto its upstream (spec §10, ADR 0011, ADR 0025).
+
+The **upstream** is computed on every run (:func:`resolve_upstream`): the default branch, or,
+for a *stacked* task (its branch is built on another task branch and a dependency is not
+closed, ADR 0025), the branch of the dependency in review that contains the others (the
+stack base). The **fork point**
+(:func:`forge.core.stack.fork_point`) is where the task's own commits start. When it is an
+ancestor of the upstream the rebase is a plain ``git rebase <upstream>``; otherwise
+``git rebase --onto <upstream> <fork>`` replays only the task's own commits (a dependency
+that was squash-merged, amended or rebased). Both are recorded in ``sync.json``.
 
 Flow of :func:`sync`:
 
@@ -7,8 +16,9 @@ Flow of :func:`sync`:
    ``zones.yml``, my own live and complete claim (:func:`forge.core.lease.require_own_claim`
    fetches the default branch and the task branches), a full clone, and a local branch that
    contains ``origin/task/<n>`` (otherwise the forced push would drop remote commits);
-2. **analysis** (read-only, :func:`classify`): upstream commits since the merge base, files
-   they share with the task (its commits plus the uncommitted changes), the categories and
+2. **analysis** (read-only, :func:`classify`): the upstream and fork point, upstream commits
+   since the merge base, files they share with the task (its own commits, from the fork
+   point, plus the uncommitted changes), the categories and
    the upstream context (commits → PRs → issues). Every GitHub read happens here, before
    anything changes, so a GitHub failure leaves the worktree untouched;
 3. **preflight**: a dirty tree is committed as ``forge: wip`` (user hooks run; a rejection is
@@ -60,7 +70,7 @@ from forge.core.escalation import (
     read_json_file,
 )
 from forge.core.git import CommitFiles, Git, GitAddFailed, GitError, Lease, PushHookRejected
-from forge.core.github import GitHubClient
+from forge.core.github import GitHubClient, PullRequest
 from forge.core.lease import (
     LeaseData,
     OwnClaim,
@@ -77,7 +87,8 @@ from forge.core.lease import (
 )
 from forge.core.output import Level, Message, Result
 from forge.core.profile import AgentProfile
-from forge.core.refresh import parse_records
+from forge.core.refresh import TaskRecord, parse_records
+from forge.core.stack import NotStackable, StackBase, StackDep, branch_stack, fork_point
 from forge.core.system import TEXT_ENCODING, replace_file
 from forge.core.tasks import (
     BLOCKED_CONFLICT,
@@ -420,7 +431,14 @@ class CheckRun:
 
 @dataclass
 class SyncRecord:
-    """The content of ``.forge/local/sync.json`` (ADR 0011)."""
+    """The content of ``.forge/local/sync.json`` (ADR 0011, ADR 0025).
+
+    ``onto`` is the upstream sha and ``onto_ref`` its ref (``refs/remotes/origin/<default>``,
+    or ``refs/remotes/origin/task/<base>`` for a stacked task, whose base dependency is
+    ``stacked_on``). ``fork`` is the fork point the rebase replays from. Files written before
+    ADR 0025 have none of the three: they read as the default branch and a ``fork`` equal to
+    ``base`` (a plain rebase, as those syncs did).
+    """
 
     task: str
     issue: int
@@ -443,6 +461,19 @@ class SyncRecord:
     conflicts: list[ConflictEntry] = field(default_factory=list)
     checks: list[CheckRun] = field(default_factory=list)
     rebased: bool = False
+    fork: str | None = None
+    onto_ref: str | None = None
+    stacked_on: StackDep | None = None
+
+    @property
+    def fork_point(self) -> str:
+        """The fork point (``base`` for a record written before ADR 0025)."""
+        return self.fork if self.fork is not None else self.base
+
+    @property
+    def upstream_name(self) -> str | None:
+        """The upstream branch name (``main``, ``task/12``), ``None`` when not recorded."""
+        return None if self.onto_ref is None else _branch_of(self.onto_ref)
 
     def to_data(self) -> dict[str, Any]:
         """JSON form written to ``sync.json``."""
@@ -469,6 +500,9 @@ class SyncRecord:
             "conflicts": [c.to_data() for c in self.conflicts],
             "checks": [c.to_data() for c in self.checks],
             "rebased": self.rebased,
+            "fork": self.fork,
+            "onto_ref": self.onto_ref,
+            "stacked_on": None if self.stacked_on is None else self.stacked_on.to_data(),
         }
 
     @classmethod
@@ -504,6 +538,9 @@ class SyncRecord:
                     for c in data["checks"]
                 ],
                 rebased=bool(data.get("rebased", False)),
+                fork=_optional_str(data.get("fork")),
+                onto_ref=_optional_str(data.get("onto_ref")),
+                stacked_on=_stack_dep(data.get("stacked_on")),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ForgeError(
@@ -511,6 +548,30 @@ class SyncRecord:
                 hint="restore the branch from the newest refs/forge/backup/ ref if needed "
                 "(`git reset --hard <ref>`), then delete the file",
             ) from exc
+
+
+def _optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"expected a non-empty string or null, got {value!r}")
+    return value
+
+
+def _stack_dep(value: Any) -> StackDep | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"stacked_on: expected an object or null, got {value!r}")
+    return StackDep(int(value["issue"]), str(value["id"]))
+
+
+def _branch_of(ref: str) -> str:
+    """``refs/remotes/<remote>/<branch>`` → ``<branch>`` (other refs are returned as given)."""
+    parts = ref.split("/", 3)
+    if len(parts) == 4 and parts[0] == "refs" and parts[1] == "remotes":
+        return parts[3]
+    return ref
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -579,6 +640,8 @@ class SyncOutcome:
     ``outcome`` is one of ``pushed``, ``up_to_date``, ``conflicts``, ``checks_failed``,
     ``push_rejected``, ``lease_rejected``, ``wip_rejected``, ``escalated``, ``aborted``.
     ``saved_ref`` is set by ``--abort`` when it saved a HEAD that differed from the backup.
+    ``onto_ref`` names the upstream branch (``main``, or ``task/<base>`` for a stacked task
+    whose base dependency is ``stacked_on``), ``fork`` the fork point (ADR 0025).
     """
 
     code: ExitCode
@@ -600,6 +663,9 @@ class SyncOutcome:
     saved_ref: str | None = None
     state_file: str | None = None
     output: str | None = None
+    onto_ref: str | None = None
+    fork: str | None = None
+    stacked_on: StackDep | None = None
     messages: list[Message] = field(default_factory=list)
 
     def info(self, text: str, hint: str | None = None) -> None:
@@ -628,6 +694,9 @@ class SyncOutcome:
             "branch": self.branch,
             "head": self.head,
             "onto": self.onto,
+            "onto_ref": self.onto_ref,
+            "fork": self.fork,
+            "stacked_on": None if self.stacked_on is None else self.stacked_on.to_data(),
             "rebased": self.rebased,
             "classification": None
             if self.classification is None
@@ -664,6 +733,9 @@ def _outcome(record: SyncRecord, code: ExitCode, outcome: str, root: Path) -> Sy
         checks=list(record.checks),
         backup_ref=record.backup_ref,
         state_file=str(sync_file(root)) if sync_file(root).exists() else None,
+        onto_ref=record.upstream_name,
+        fork=record.fork,
+        stacked_on=record.stacked_on,
     )
 
 
@@ -671,7 +743,12 @@ def _outcome(record: SyncRecord, code: ExitCode, outcome: str, root: Path) -> Sy
 
 
 def _local_claim(git: Git, head: str, onto: str, task_id: str) -> tuple[str, str | None] | None:
-    """The claim commit (sha, run) carried by ``head`` above its merge base with ``onto``."""
+    """The claim commit (sha, run) carried by ``head`` above its merge base with ``onto``.
+
+    ``onto`` may be a stacked upstream (a dependency's branch): the range then also holds the
+    task's own commits (they are never under a dependency's tip), and only Forge events of
+    ``task_id`` are considered, so a dependency's own claim commit is never taken.
+    """
     base = git.merge_base(onto, head)
     commits = git.commits(f"{base}..{head}", first_parent=True)
     index = event_commit_index(commits, task_id)
@@ -683,8 +760,27 @@ def _local_claim(git: Git, head: str, onto: str, task_id: str) -> tuple[str, str
     return commits[index].sha, run_of(commits[index].trailers)
 
 
-def _verify_claim(ctx: SyncContext, issue: int, record: SyncRecord | None = None) -> OwnClaim:
+def _my_open_pull(ctx: SyncContext, issue: int, login: str) -> PullRequest | None:
+    """My open pull request from ``task/<issue>`` (any base), or ``None``."""
+    name = TaskMetadata.branch_name(issue)
+    for pr in ctx.github.list_pulls(state="open", head=name):
+        if pr.author.casefold() == login.casefold():
+            return pr
+    return None
+
+
+def _verify_claim(
+    ctx: SyncContext,
+    issue: int,
+    record: SyncRecord | None = None,
+    notes: list[str] | None = None,
+) -> OwnClaim:
     """My own, complete and live claim on ``issue`` (exit 5 otherwise).
+
+    A **stale** claim of mine is accepted when my open pull request from ``task/<issue>``
+    exists (ADR 0025 §2): the open PR holds the zones and ``forge next`` never reclaims a task
+    in review. A note saying so is appended to ``notes``; the lease rewritten after the push
+    renews the claim. A stale claim without an open PR is refused.
 
     During a sync the lease may still name the claim as it was before the rebase. With the
     ADR 0011 run rule it matches anyway; a lease without ``run`` (older claims) is accepted
@@ -711,6 +807,15 @@ def _verify_claim(ctx: SyncContext, issue: int, record: SyncRecord | None = None
         )
     activity = max(claim.tip_date, lease.heartbeat_at)
     if is_stale(activity, ctx.config.lease_hours, ctx.now()):
+        pr = _my_open_pull(ctx, issue, own.login)
+        if pr is not None:
+            if notes is not None:
+                notes.append(
+                    f"your claim on #{issue} ({task_id}) went stale at "
+                    f"{format_time(stale_at(activity, ctx.config.lease_hours))}; it is synced "
+                    f"because your pull request #{pr.number} is open, and the lease is renewed"
+                )
+            return own
         raise PreconditionError(
             f"your claim on #{issue} ({task_id}) went stale at "
             f"{format_time(stale_at(activity, ctx.config.lease_hours))}; a stale claim holds "
@@ -720,21 +825,126 @@ def _verify_claim(ctx: SyncContext, issue: int, record: SyncRecord | None = None
     return own
 
 
-def _dependency_zones(ctx: SyncContext, meta: TaskMetadata, warnings: list[str]) -> list[str]:
+def _records_by_id(ctx: SyncContext, meta: TaskMetadata) -> dict[str, TaskRecord]:
+    """Every task record by id (the lowest issue number on a duplicate id); empty when the
+    task has no dependencies (nothing to look up)."""
     if not meta.depends_on:
-        return []
+        return {}
     issues = ctx.github.list_issues(state="all", labels=[FORGE_TASK_LABEL])
-    by_id: dict[str, TaskMetadata] = {}
+    by_id: dict[str, TaskRecord] = {}
     for rec in parse_records(issues, []):
-        by_id.setdefault(rec.meta.id, rec.meta)
+        by_id.setdefault(rec.meta.id, rec)
+    return by_id
+
+
+def _dependency_zones(
+    meta: TaskMetadata, by_id: Mapping[str, TaskRecord], warnings: list[str]
+) -> list[str]:
     zones: list[str] = []
     for dep in meta.depends_on:
         found = by_id.get(dep)
         if found is None:
             warnings.append(f"dependency {dep} not found; its zones are not considered")
             continue
-        zones.extend(found.zones)
+        zones.extend(found.meta.zones)
     return zones
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """Where the task's branch belongs on this run (ADR 0025 §2).
+
+    ``ref`` is the remote-tracking ref (``refs/remotes/origin/<default>``, or
+    ``refs/remotes/origin/task/<base>`` while stacked), ``sha`` its commit and ``stack`` the
+    stack base (``None`` when the task is not stacked).
+    """
+
+    ref: str
+    sha: str
+    stack: StackBase | None = None
+
+    @property
+    def name(self) -> str:
+        """The branch name (``main``, ``task/12``)."""
+        return _branch_of(self.ref)
+
+
+def resolve_upstream(
+    git: Git,
+    github: GitHubClient,
+    meta: TaskMetadata,
+    by_id: Mapping[str, TaskRecord],
+    *,
+    head: str,
+    default_branch: str,
+    remote: str = "origin",
+    warnings: list[str] | None = None,
+) -> Upstream:
+    """The task's upstream (ADR 0025 §2); the remote refs must have been fetched.
+
+    The task is stacked only when its branch (``head``) is built on another branch's commits
+    (:func:`forge.core.stack.is_stacked_branch`: its fork point is not on the default branch)
+    and a dependency is not closed. The upstream is then the stack base's
+    ``<remote>/task/<base>`` (:func:`forge.core.stack.branch_stack`). A dependency that is
+    not in review any more (pull request closed without a merge, branch gone) or dependencies
+    on separate branches raise :class:`PreconditionError` (exit 5).
+
+    Otherwise the upstream is ``<remote>/<default>``. A task that was never stacked stays on
+    the default branch even when a dependency is open (reopened after its merge, say): a
+    warning per open dependency is appended to ``warnings``. Dependency ids unknown to
+    GitHub are ignored here (sync warns about them, as before).
+    """
+    found = branch_stack(
+        git, github, meta, head, by_id, default_branch=default_branch, remote=remote
+    )
+    if found is None and warnings is not None:
+        for dep_id in meta.depends_on:
+            dep = by_id.get(dep_id)
+            if dep is not None and dep.issue.state != "closed":
+                warnings.append(
+                    f"dependency {dep_id} (#{dep.issue.number}) is not closed, but "
+                    f"{meta.id} is not stacked on it (its branch starts on {default_branch}): "
+                    f"it is synced onto {remote}/{default_branch}"
+                )
+    if isinstance(found, NotStackable):
+        raise PreconditionError(
+            f"{meta.id} is stacked on dependencies that are not closed, but it cannot be "
+            f"synced onto them: {found.detail}",
+            hint="wait until each open dependency is back in review (an open pull "
+            f"request from its task branch, pushed to {remote}) or merged, then run "
+            "`forge sync` again; if it will not come back, escalate with "
+            "`forge escalate --reason ...`",
+        )
+    if found is not None:
+        return Upstream(f"refs/remotes/{remote}/task/{found.issue}", found.tip, found)
+    default_ref = f"refs/remotes/{remote}/{default_branch}"
+    default_sha = git.rev_parse(default_ref)
+    if default_sha is None:  # pragma: no cover - require_own_claim fetched it
+        raise PreconditionError(f"{default_ref} not found")
+    return Upstream(default_ref, default_sha)
+
+
+def own_start(git: Git, fork: str, base: str) -> str:
+    """Where the task's own commits start: ``fork``, or ``base`` (the merge base with the
+    upstream) when ``fork`` is under it.
+
+    For a task that was never stacked both are the same commit. ``fork`` under ``base``
+    happens when the upstream was merged into the branch by hand: ``base`` then keeps the
+    upstream's commits out of the task's files, as before ADR 0025.
+    """
+    return base if git.is_ancestor(fork, base) else fork
+
+
+def _needs_rebase(git: Git, onto: str, fork: str, head: str) -> bool:
+    """True when ``head`` must be rebased onto ``onto``.
+
+    It must when ``onto`` is not in ``head``, or when ``head`` still carries commits below the
+    fork point that ``onto`` lacks (a dependency squash-merged, amended, or closed without a
+    merge while the upstream did not move).
+    """
+    if not git.is_ancestor(onto, head):
+        return True
+    return not git.is_ancestor(fork, onto) and git.is_ancestor(fork, head)
 
 
 # --------------------------------------------------------------------------- git helpers
@@ -968,13 +1178,22 @@ def _stop(
 def _drive(
     ctx: SyncContext, root: Path, record: SyncRecord, task_zones: TaskScope, *, start: bool
 ) -> SyncOutcome | None:
-    """Run (``start``) or continue the rebase until it ends (``None``) or stops for good."""
+    """Run (``start``) or continue the rebase until it ends (``None``) or stops for good.
+
+    A start rebases onto ``record.onto``: plainly when the fork point is an ancestor of it,
+    otherwise with ``--onto <onto> <fork>`` so only the task's own commits are replayed.
+    """
     git = ctx.git
     record.rebased = True
     write_sync(root, record)
     if start:
+        fork = record.fork_point
         result = git.rebase(
-            record.onto, rerere=True, keep_empty=True, committer_date_is_author_date=True
+            record.onto,
+            rerere=True,
+            keep_empty=True,
+            committer_date_is_author_date=True,
+            upstream=None if git.is_ancestor(fork, record.onto) else fork,
         )
     else:
         result = git.rebase_continue(rerere=True)
@@ -1018,7 +1237,7 @@ def _escalate(
         files=files,
         context=record.upstream,
         key=key,
-        default_branch=ctx.config.project.default_branch,
+        default_branch=record.upstream_name or ctx.config.project.default_branch,
         saved_ref=saved,
     )
     append_sync_log(root, _log_entry(record, ctx.now(), head=_head(ctx.git), outcome="escalated"))
@@ -1122,6 +1341,7 @@ def _finish(
     checks_passed: bool | None,
 ) -> SyncOutcome:
     """After the push (or when up to date): lease, label, log, summary, current.json."""
+    upstream = record.upstream_name or ctx.config.project.default_branch
     out = _outcome(record, ExitCode.OK, outcome, root)
     out.head = head
     out.lease = _refresh_lease(ctx, record, head)
@@ -1148,7 +1368,7 @@ def _finish(
             SYNC_MARKER,
             key_line(key),
             f"**Forge sync**: `{record.branch}` rebased onto "
-            f"`{ctx.config.project.default_branch}` (`{record.onto[:12]}`, "
+            f"`{upstream}` (`{record.onto[:12]}`, "
             f"{record.upstream_count} upstream commit(s)) and pushed (`{head[:12]}`). "
             f"Category: {record.classification.primary.value}.",
             "",
@@ -1162,10 +1382,15 @@ def _finish(
         write_current(root, replace(current, claim=claim))
     remove_sync(root)
     out.state_file = None
+    stacked = (
+        ""
+        if record.stacked_on is None
+        else f" (stacked on {record.stacked_on.task_id}, #{record.stacked_on.issue})"
+    )
     if outcome == "pushed":
-        out.info(f"{record.branch} synced onto {ctx.config.project.default_branch} and pushed")
+        out.info(f"{record.branch} synced onto {upstream}{stacked} and pushed")
     else:
-        out.info(f"{record.branch} is up to date with {ctx.config.project.default_branch}")
+        out.info(f"{record.branch} is up to date with {upstream}{stacked}")
     return out
 
 
@@ -1246,7 +1471,11 @@ def _require_record(root: Path, what: str) -> SyncRecord:
 
 
 def sync(ctx: SyncContext, options: SyncOptions | None = None) -> SyncOutcome:
-    """``forge sync``: rebase the current task onto ``origin/<default>`` and push (ADR 0011).
+    """``forge sync``: rebase the current task onto its upstream and push (ADR 0011, 0025).
+
+    The upstream is ``origin/<default>``, or the stack base's ``origin/task/<base>`` while the
+    branch is stacked and a dependency is not closed (:func:`resolve_upstream`; a dependency
+    no longer in review is exit 5). Only the task's own commits, from the fork point, are replayed.
 
     Returns exit 0 (pushed or up to date), 2 (conflicts left, failing checks, a hook rejected
     the wip commit or the push), 4 (escalated) or 5 (push lease rejected). Preconditions
@@ -1278,7 +1507,8 @@ def sync(ctx: SyncContext, options: SyncOptions | None = None) -> SyncOutcome:
             hint=f"`git switch {location.branch}`, then run `forge sync`",
         )
     issue = location.issue
-    own = _verify_claim(ctx, issue)
+    notes: list[str] = []
+    own = _verify_claim(ctx, issue, notes=notes)
     meta = own.record.meta
     task_zones = _task_zones(ctx, meta)
     remote_tip = own.claim.tip
@@ -1294,13 +1524,25 @@ def sync(ctx: SyncContext, options: SyncOptions | None = None) -> SyncOutcome:
 
     # ---- analysis: read-only (git and GitHub), before anything changes
     warnings: list[str] = []
-    onto_ref = f"refs/remotes/{ctx.remote}/{ctx.config.project.default_branch}"
-    onto = git.rev_parse(onto_ref)
-    if onto is None:  # pragma: no cover - require_own_claim fetched it
-        raise PreconditionError(f"{onto_ref} not found")
-    base = git.merge_base(onto, original_tip)  # a wip commit on top does not change it
+    default = ctx.config.project.default_branch
+    by_id = _records_by_id(ctx, meta)
+    target = resolve_upstream(
+        git,
+        ctx.github,
+        meta,
+        by_id,
+        head=original_tip,
+        default_branch=default,
+        remote=ctx.remote,
+        warnings=warnings,
+    )
+    onto = target.sha
+    # wip commits carry no trailers: the fork point and merge base are the same without them
+    fork = fork_point(git, f"refs/remotes/{ctx.remote}/{default}", original_tip, meta.id)
+    base = git.merge_base(onto, original_tip)
     upstream: list[CommitFiles] = git.commits_with_files(f"{base}..{onto}")
-    task_commits = git.commits_with_files(f"{base}..{original_tip}")
+    start = own_start(git, fork, base)
+    task_commits = git.commits_with_files(f"{start}..{original_tip}")
     upstream_files = {f for c in upstream for f in c.files}
     # the files of the wip commit below are exactly the uncommitted changes
     task_files = {f for c in task_commits for f in c.files} | set(git.dirty_files())
@@ -1309,7 +1551,7 @@ def sync(ctx: SyncContext, options: SyncOptions | None = None) -> SyncOutcome:
         task_files,
         zones=ctx.zones,
         task_zones=task_zones.zones,
-        dependency_zones=_dependency_zones(ctx, meta, warnings),
+        dependency_zones=_dependency_zones(meta, by_id, warnings),
     )
     relevant = set(classification.shared)
     for files in classification.semantic.values():
@@ -1371,18 +1613,23 @@ def sync(ctx: SyncContext, options: SyncOptions | None = None) -> SyncOutcome:
         classification=classification,
         upstream=context,
         upstream_count=len(upstream),
+        fork=fork,
+        onto_ref=target.ref,
+        stacked_on=None
+        if target.stack is None
+        else StackDep(target.stack.issue, target.stack.task_id),
     )
     write_sync(root, record)
     prune_backups(git, issue, keep=[backup])
 
-    behind = not git.is_ancestor(onto, head)
+    behind = _needs_rebase(git, onto, fork, head)
     if not behind and head == remote_tip:
         out = _finish(ctx, root, record, head, "up_to_date", None)
-        _add_warnings(out, warnings, wip)
+        _add_warnings(out, warnings, wip, notes)
         return out
     stopped = _drive(ctx, root, record, task_zones, start=True) if behind else None
     out = stopped if stopped is not None else _verify_and_push(ctx, root, record)
-    _add_warnings(out, warnings, wip)
+    _add_warnings(out, warnings, wip, notes)
     return out
 
 
@@ -1392,7 +1639,11 @@ def _unstage(git: Git) -> None:
         git.reset("HEAD", "mixed")
 
 
-def _add_warnings(out: SyncOutcome, warnings: Iterable[str], wip: bool) -> None:
+def _add_warnings(
+    out: SyncOutcome, warnings: Iterable[str], wip: bool, notes: Iterable[str] = ()
+) -> None:
+    for text in notes:
+        out.info(text)
     if wip:
         out.info(f"uncommitted changes were committed as `{WIP_MESSAGE}`")
     for text in warnings:
@@ -1411,7 +1662,8 @@ def sync_continue(ctx: SyncContext) -> SyncOutcome:
     git = ctx.git
     root = git.root()
     record = _require_record(root, "continue")
-    own = _verify_claim(ctx, record.issue, record)
+    notes: list[str] = []
+    own = _verify_claim(ctx, record.issue, record, notes)
     task_zones = _task_zones(ctx, own.record.meta)
     if git.rebase_in_progress():
         unmerged = git.conflicted_files()
@@ -1422,9 +1674,9 @@ def sync_continue(ctx: SyncContext) -> SyncOutcome:
             return out
         _mark_manual(record)
         stopped = _drive(ctx, root, record, task_zones, start=False)
-        if stopped is not None:
-            return stopped
-        return _verify_and_push(ctx, root, record)
+        out = stopped if stopped is not None else _verify_and_push(ctx, root, record)
+        _add_warnings(out, (), False, notes)
+        return out
     if git.current_branch() != record.branch:
         raise PreconditionError(
             f"{record.branch} is not checked out in {root}",
@@ -1436,17 +1688,20 @@ def sync_continue(ctx: SyncContext) -> SyncOutcome:
             hint="commit your fixes, then run `forge sync --continue`",
         )
     head = _head(git)
-    if not git.is_ancestor(record.onto, head):
+    if _needs_rebase(git, record.onto, record.fork_point, head):
         # the rebase never started, or was aborted outside Forge: start it again. Every
         # conflict of the earlier attempt is replayed (and recorded again) by the new rebase,
         # so the old entries are dropped: no path is reported twice.
         record.conflicts = []
         stopped = _drive(ctx, root, record, task_zones, start=True)
         if stopped is not None:
+            _add_warnings(stopped, (), False, notes)
             return stopped
     else:
         _mark_manual(record)
-    return _verify_and_push(ctx, root, record)
+    out = _verify_and_push(ctx, root, record)
+    _add_warnings(out, (), False, notes)
+    return out
 
 
 def _mark_manual(record: SyncRecord) -> None:
@@ -1538,13 +1793,16 @@ __all__ = [
     "SyncRecord",
     "SyncState",
     "TaskScope",
+    "Upstream",
     "classify",
     "contract_dependencies",
     "is_aborted_ref",
     "load_sync_zones",
+    "own_start",
     "prune_backups",
     "read_sync",
     "read_sync_log",
+    "resolve_upstream",
     "run_shell",
     "sync",
     "sync_abort",

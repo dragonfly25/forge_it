@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from forge.core.claim import reclaim_task
 from forge.core.errors import ExitCode, ForgeError, PreconditionError
 from forge.core.escalation import ESCALATION_MARKER
 from forge.core.git import Git
 from forge.core.github import GitHubError
-from forge.core.lease import is_lease_comment
+from forge.core.lease import heartbeat, is_lease_comment
+from forge.core.stack import StackDep
 from forge.core.sync import (
     ABORTED_SUFFIX,
     BACKUP_PREFIX,
@@ -46,6 +48,10 @@ from support.sync_world import (
     LOCK_COMMAND,
     Recorder,
     SyncWorld,
+    amend_dep,
+    land_dep,
+    reopened_dependency,
+    stacked_pair,
     status,
     sync_config,
 )
@@ -1273,3 +1279,342 @@ def test_abort_without_a_rebase_has_no_discard_warning(sw: SyncWorld) -> None:
     _, git, tip, config = checks_failed_sync(sw)
     out = sync_abort(sw.ctx(config=config))
     assert out.code == ExitCode.OK and out.warnings == [] and head(git) == tip
+
+
+# --------------------------------------------------------------------------- stacked (ADR 0025)
+
+
+def rebase_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | None]]:
+    """Record ``(onto, upstream)`` of every ``Git.rebase`` call (the real rebase still runs)."""
+    calls: list[tuple[str, str | None]] = []
+    real = Git.rebase
+
+    def spy(self: Git, onto: str, **kwargs: Any) -> Any:
+        calls.append((onto, kwargs.get("upstream")))
+        return real(self, onto, **kwargs)
+
+    monkeypatch.setattr(Git, "rebase", spy)
+    return calls
+
+
+def own_commits(git: Git, below: str) -> list[str]:
+    """Subjects of ``below..HEAD`` (newest first), the claim commit shown as ``claim``."""
+    return [
+        "claim" if TRAILER_CLAIM in c.trailers else c.subject
+        for c in git.commits(f"{below}..HEAD", first_parent=True)
+    ]
+
+
+def own_claim(git: Git, below: str) -> str:
+    """The sha of the claim commit in ``below..HEAD``."""
+    found = [c.sha for c in git.commits(f"{below}..HEAD") if TRAILER_CLAIM in c.trailers]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def test_stacked_sync_follows_a_dependency_that_moved_forward(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    sw.commit("alice", "src/api/a2.py", "a2\n", "feat: a2")
+    a_new = sw.push_task("alice", st.a)
+    calls = rebase_calls(monkeypatch)
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(a_new, None)]  # the fork point is under the new tip: plain rebase
+    assert out.onto == a_new and out.onto_ref == f"task/{st.a}" and out.fork == st.a_tip
+    assert out.stacked_on == StackDep(st.a, "M1-T01")
+    assert out.to_data()["stacked_on"] == {"issue": st.a, "id": "M1-T01"}
+    assert own_commits(st.git, a_new) == ["feat: work", "claim"]
+    assert sw.remote_tip(st.b) == head(st.git)
+    assert out.classification is not None and out.classification.task_files == 1
+    lease = sw.lease(st.b).data
+    assert lease is not None and lease.claim == own_claim(st.git, a_new)
+    assert any(
+        m.text == f"task/{st.b} synced onto task/{st.a} (stacked on M1-T01, #{st.a}) and pushed"
+        for m in out.messages
+    )
+    # re-run: nothing to do
+    again = sync(sw.ctx("bob"))
+    assert again.outcome == "up_to_date" and len(calls) == 1
+
+
+def test_stacked_sync_onto_an_amended_dependency_replays_only_its_own_commits(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    a_new = amend_dep(sw, st, "src/api/a.py", "a1 amended\n")
+    calls = rebase_calls(monkeypatch)
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(a_new, st.a_tip)]  # git rebase --onto <new tip> <fork>
+    assert own_commits(st.git, a_new) == ["feat: work", "claim"]
+    assert not st.git.is_ancestor(st.a_tip, head(st.git))
+    assert (st.git.cwd / "src/api/a.py").read_text() == "a1 amended\n"
+    assert sync(sw.ctx("bob")).outcome == "up_to_date" and len(calls) == 1
+
+
+def test_dependency_squash_merged_rebases_onto_main_with_only_own_commits(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # two commits on the same file: a plain rebase would replay them onto the squash and
+    # conflict (add/add); --onto replays only the task's own commits
+    st = stacked_pair(sw, a_files=(("src/api/a.py", "a1\n"), ("src/api/a.py", "a2\n")))
+    sw.commit("bob", "src/web/b.js", "b\n")
+    squash = land_dep(sw, st, "squash")
+    calls = rebase_calls(monkeypatch)
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(squash, st.a_tip)]
+    assert out.stacked_on is None and out.onto_ref == "main" and out.conflicts == []
+    assert own_commits(st.git, squash) == ["feat: work", "claim"]
+    assert (st.git.cwd / "src/api/a.py").read_text() == "a2\n"
+    assert sw.remote_tip(st.b) == head(st.git)
+    assert any(m.text == f"task/{st.b} synced onto main and pushed" for m in out.messages)
+    again = sync(sw.ctx("bob"))
+    assert again.outcome == "up_to_date" and again.fork == squash and len(calls) == 1
+
+
+def test_dependency_merged_with_a_merge_commit_needs_a_plain_rebase(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    merge = land_dep(sw, st, "merge")
+    calls = rebase_calls(monkeypatch)
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(merge, None)]
+    assert own_commits(st.git, merge) == ["feat: work", "claim"]
+    assert out.stacked_on is None
+
+
+def test_dependency_pr_closed_unmerged_is_exit_5_and_nothing_changes(sw: SyncWorld) -> None:
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    tip = head(st.git)
+    sw.fake.fake_close_pull(st.a_pr)
+
+    with pytest.raises(PreconditionError, match="not in review: M1-T01") as info:
+        sync(sw.ctx("bob"))
+
+    assert info.value.code == ExitCode.PRECONDITION
+    assert info.value.hint is not None and "back in review" in info.value.hint
+    assert head(st.git) == tip and read_sync(st.git.cwd) is None
+    assert st.git.list_refs(f"{BACKUP_PREFIX}/") == {}
+
+
+def test_dependency_branch_gone_while_its_pr_is_open_is_exit_5(sw: SyncWorld) -> None:
+    st = stacked_pair(sw)
+    sw.world.git_world.remote_git.run("update-ref", "-d", f"refs/heads/task/{st.a}")
+    with pytest.raises(PreconditionError, match="not in review"):
+        sync(sw.ctx("bob"))
+    assert read_sync(st.git.cwd) is None
+
+
+def test_dependency_closed_unmerged_drops_its_commits_and_an_interrupted_run_converges(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dependency closed as not planned while main did not move: main is already in the
+    branch, but the dependency's commits below the fork point must go. The first run is
+    interrupted right before the rebase; ``--continue`` restarts it from sync.json."""
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    sw.fake.update_issue(st.a, state="closed", state_reason="not_planned")
+    main = st.git.rev_parse("origin/main")
+    assert main is not None
+    calls = rebase_calls(monkeypatch)
+    spy = Git.rebase
+
+    def interrupted(self: Git, onto: str, **kwargs: Any) -> Any:
+        monkeypatch.setattr(Git, "rebase", spy)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Git, "rebase", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sync(sw.ctx("bob"))
+    record = read_sync(st.git.cwd)
+    assert record is not None and record.fork == st.a_tip and record.onto == main
+
+    out = sync_continue(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(main, st.a_tip)]
+    assert own_commits(st.git, main) == ["feat: work", "claim"]
+    assert not (st.git.cwd / "src/api/a.py").exists()
+    assert sync(sw.ctx("bob")).outcome == "up_to_date" and len(calls) == 1
+
+
+def test_dependency_force_pushed_during_the_sync_converges_on_the_next_run(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Race: alice amends A right after bob's sync fetched. Bob's sync builds on the tip it
+    saw (its own push is a CAS on task/<b> only); the next sync moves B onto the new tip."""
+    st = stacked_pair(sw)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    amended: list[str] = []
+
+    def alice_amends() -> None:
+        st.git.after_fetch = None
+        amended.append(amend_dep(sw, st, "src/api/a.py", "a1 amended\n"))
+
+    st.git.after_fetch = alice_amends
+    first = sync(sw.ctx("bob"))
+    assert first.outcome == "pushed" and first.onto == st.a_tip and amended
+    calls = rebase_calls(monkeypatch)
+
+    second = sync(sw.ctx("bob"))
+
+    assert second.outcome == "pushed" and calls == [(amended[0], st.a_tip)]
+    assert own_commits(st.git, amended[0]) == ["feat: work", "claim"]
+    assert sync(sw.ctx("bob")).outcome == "up_to_date"
+
+
+def test_stacked_conflict_then_abort_restores_the_branch(sw: SyncWorld) -> None:
+    st = stacked_pair(sw, a_files=(("src/api/a.py", "a1\n"), ("docs/x.md", "a\n")))
+    sw.commit("bob", "docs/x.md", "b\n")
+    tip = head(st.git)
+    remote = sw.remote_tip(st.b)
+    amend_dep(sw, st, "docs/x.md", "a amended\n")
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.AGENT_ACTION and out.unresolved == ["docs/x.md"]
+    record = read_sync(st.git.cwd)
+    assert record is not None and record.fork == st.a_tip
+    assert record.onto_ref == f"refs/remotes/origin/task/{st.a}"
+    assert record.stacked_on == StackDep(st.a, "M1-T01")
+    raw = json.loads((st.git.cwd / ".forge/local/sync.json").read_text())
+    assert raw["fork"] == st.a_tip and raw["stacked_on"] == {"issue": st.a, "id": "M1-T01"}
+
+    aborted = sync_abort(AbortContext(st.git))
+
+    assert aborted.code == ExitCode.OK and aborted.outcome == "aborted"
+    assert head(st.git) == tip and not st.git.rebase_in_progress()
+    assert read_sync(st.git.cwd) is None and status(st.git) == ""
+    assert (st.git.cwd / "docs/x.md").read_text() == "b\n"
+    assert sw.remote_tip(st.b) == remote
+
+
+def test_stacked_conflict_then_continue_keeps_only_own_commits(sw: SyncWorld) -> None:
+    st = stacked_pair(sw, a_files=(("src/api/a.py", "a1\n"), ("docs/x.md", "a\n")))
+    sw.commit("bob", "docs/x.md", "b\n")
+    a_new = amend_dep(sw, st, "docs/x.md", "a amended\n")
+    assert sync(sw.ctx("bob")).code == ExitCode.AGENT_ACTION
+    (st.git.cwd / "docs/x.md").write_text("a amended\nb\n")
+    st.git.add(["docs/x.md"])
+
+    out = sync_continue(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert own_commits(st.git, a_new) == ["feat: work", "claim"]
+    assert out.onto_ref == f"task/{st.a}" and sw.remote_tip(st.b) == head(st.git)
+
+
+@pytest.mark.parametrize("in_review", [True, False])
+def test_never_stacked_task_with_a_reopened_dependency_syncs_onto_main(
+    sw: SyncWorld, monkeypatch: pytest.MonkeyPatch, in_review: bool
+) -> None:
+    """A task claimed on main after its dependency merged is not stacked because the
+    dependency was reopened: in review again (its branch back, a new PR) or not (no PR, no
+    branch, which used to be exit 5). It syncs onto main, with a warning."""
+    ro = reopened_dependency(sw, in_review=in_review)
+    sw.commit("bob", "src/web/b.js", "b\n")
+    up, _ = sw.upstream({"docs/up.md": "up\n"})
+    calls = rebase_calls(monkeypatch)
+
+    out = sync(sw.ctx("bob"))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert calls == [(up, None)]  # a plain rebase onto main
+    assert out.onto == up and out.onto_ref == "main" and out.stacked_on is None
+    assert out.fork == ro.squash  # the merge base: the task forks on main
+    assert out.to_data()["stacked_on"] is None
+    assert own_commits(ro.git, up) == ["feat: work", "claim"]
+    assert not ro.git.is_ancestor(ro.a_tip, head(ro.git))  # nothing of A's branch came in
+    assert sw.remote_tip(ro.b) == head(ro.git)
+    warned = [w for w in out.warnings if "is not stacked on it" in w]
+    assert warned == [
+        f"dependency M1-T01 (#{ro.a}) is not closed, but M1-T02 is not stacked on it (its "
+        "branch starts on main): it is synced onto origin/main"
+    ]
+    assert any(m.text == f"task/{ro.b} synced onto main and pushed" for m in out.messages)
+    if in_review:  # A's branch and PR are untouched
+        assert sw.remote_tip(ro.a) == ro.a_tip
+    # re-run: up to date, same answer
+    again = sync(sw.ctx("bob"))
+    assert again.outcome == "up_to_date" and again.onto_ref == "main" and len(calls) == 1
+
+
+def test_sync_json_without_fork_from_an_older_forge_still_continues(sw: SyncWorld) -> None:
+    n, _, git = in_zone_conflict(sw)
+    assert sync(sw.ctx()).code == ExitCode.AGENT_ACTION
+    path = git.cwd / ".forge/local/sync.json"
+    raw = json.loads(path.read_text())
+    for key in ("fork", "onto_ref", "stacked_on"):
+        del raw[key]
+    path.write_text(json.dumps(raw))
+    record = read_sync(git.cwd)
+    assert record is not None and record.fork is None and record.onto_ref is None
+    assert record.fork_point == record.base and record.upstream_name is None
+    (git.cwd / "src/api/routes.py").write_text("upstream\ntask\n")
+    git.add(["src/api/routes.py"])
+
+    out = sync_continue(sw.ctx())
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert sw.remote_tip(n) == head(git)
+
+
+def test_stale_claim_with_my_open_pr_is_synced_and_renewed_while_a_reclaim_is_refused(
+    sw: SyncWorld,
+) -> None:
+    """ADR 0025 §2. Race: carol tries ``forge reclaim`` on the stale claim right before bob's
+    push; the open PR keeps the task in review, so her reclaim takes nothing and bob's sync
+    pushes and renews the lease."""
+    st = stacked_pair(sw)
+    pr = sw.github("bob").create_pull(
+        "[M1-T02] task", "body", f"task/{st.b}", f"task/{st.a}", draft=True
+    )
+    sw.commit("bob", "src/web/b.js", "b\n")
+    later = T0 + timedelta(hours=30)
+    reclaims: list[Any] = []
+
+    def carol_reclaims(src: str, dst: str) -> None:
+        st.git.before_push = None
+        ctx = sw.world.ctx("carol", clock=Clock(later))
+        reclaims.append(reclaim_task(ctx, str(st.b)))
+
+    st.git.before_push = carol_reclaims
+    out = sync(sw.ctx("bob", now=later))
+
+    assert out.code == ExitCode.OK and out.outcome == "pushed", out.messages
+    assert reclaims and reclaims[0].claimed is None
+    assert any("went stale" in m.text and f"#{pr.number} is open" in m.text for m in out.messages)
+    lease = sw.lease(st.b).data
+    assert lease is not None and lease.heartbeat_at == later
+    assert lease.claim == own_claim(st.git, f"origin/task/{st.a}")
+    beat = heartbeat(sw.ctx("bob", now=later + timedelta(minutes=1)), st.b)  # live again
+    assert beat.heartbeat_at == later + timedelta(minutes=1)
+
+
+def test_stale_claim_without_my_open_pr_is_still_refused(sw: SyncWorld) -> None:
+    st = stacked_pair(sw)
+    later = T0 + timedelta(hours=30)
+    with pytest.raises(PreconditionError, match="went stale"):
+        sync(sw.ctx("bob", now=later))
+    # a pull request from the branch that someone else opened does not count
+    sw.github("alice").create_pull("x", "body", f"task/{st.b}", "main")
+    with pytest.raises(PreconditionError, match="went stale"):
+        sync(sw.ctx("bob", now=later))
+    assert read_sync(st.git.cwd) is None and st.git.list_refs(f"{BACKUP_PREFIX}/") == {}

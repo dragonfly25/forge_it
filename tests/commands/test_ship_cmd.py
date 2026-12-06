@@ -22,6 +22,7 @@ from forge.core.github import GitHubClient
 from forge.core.pr_body import BEGIN_MARKER
 from support.scenarios import T0, Clock
 from support.ship_world import ShipWorld
+from support.sync_world import stacked_pair
 
 if TYPE_CHECKING:
     from conftest import GitWorld
@@ -175,6 +176,29 @@ def test_ship_human_output(env: Env) -> None:
     assert f"PR #{pr.number}: {pr.url}" in result.stdout
     assert "src/web/w.js  zone web" in result.stdout
     assert "Reviewers requested: @bob" in result.stdout
+
+
+def test_ship_stacked_human_and_json_output(env: Env) -> None:
+    st = stacked_pair(env.sw, dep_user="bob", user="alice", b_zones=("web",))
+    env.sw.commit("alice", "src/web/w.js", "w\n")
+
+    result = env.human("ship")
+
+    assert result.exit_code == 0, result.output
+    pr = env.sw.pull(st.b)
+    assert f"PR #{pr.number} (draft): {pr.url}" in result.stdout
+    assert (
+        f"Stacked on M1-T01 (#{st.a}, pull request #{st.a_pr}): targets task/{st.a}, "
+        "no reviewers until it merges" in result.stdout
+    )
+    assert "Reviewers requested" not in result.stdout
+
+    code, again = env.invoke("ship")
+    assert code == 0
+    data = again["data"]
+    assert data["stacked_on"] == {"issue": st.a, "id": "M1-T01", "pr": st.a_pr}
+    assert data["pr"]["base"] == f"task/{st.a}" and data["pr"]["draft"] is True
+    assert data["sync"]["onto_ref"] == f"task/{st.a}"
 
 
 def test_ship_unzoned_error_exits_2(

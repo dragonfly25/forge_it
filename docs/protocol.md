@@ -70,6 +70,8 @@ A claim whose lease has expired still derives `in-progress`. It is shown as **st
 - it carries `blocked:conflict`;
 - its zones overlap a **zone holder**: any task with a live claim or an open PR (section 5).
 
+A `blocked` task whose open dependencies are all in review, on branches ordered by ancestry, is **stackable** ([ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)). Without `--stack` it is excluded with reason `stackable`. With `--stack` it becomes a candidate, after every task that is not stacked. Holders that are already under its stack base do not count for zone overlap.
+
 Order: handoff tasks first, then milestone, wave, size (S before M), issue number. Tasks whose tier the agent cannot serve are skipped unless `--any-tier`. `--task <M1-T07|#42|42>` restricts the choice to one task, under the same checks.
 
 ### The claim
@@ -77,7 +79,7 @@ Order: handoff tasks first, then milestone, wave, size (S before M), issue numbe
 A claim is a compare-and-swap push. It works on any git remote.
 
 1. Forge creates an **empty claim commit** with `git commit-tree`, with the trailers `Forge-Claim: <login>`, `Forge-Agent: <agent id>`, `Forge-Task: <id>` and a unique `Forge-Run`.
-   - New task: the parent is `origin/<default>`.
+   - New task: the parent is `origin/<default>`, or the stack base tip (`origin/task/<dep>`) for a stacked task.
    - Handoff, release or reclaim: the parent is the current tip of `task/<n>`.
 2. Forge pushes it with an explicit lease. A new task uses `--force-with-lease=refs/heads/task/<n>:` (the ref must not exist). A resume expects the old tip. A bare `--force` is never used.
 3. A rejected push means someone else won. Forge tries the next candidate, up to `claim.max_attempts`. If none is left, it exits 3.

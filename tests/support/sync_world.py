@@ -10,7 +10,7 @@ one clone per simulated user and a shared ``FakeGitHub``. Users claim tasks thro
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,7 +20,7 @@ from forge.core.git import Git, Lease
 from forge.core.github_fake import FakeGitHub
 from forge.core.lease import FoundLease, find_lease
 from forge.core.sync import CommandRun, SyncContext, run_shell
-from forge.core.tasks import TaskType
+from forge.core.tasks import TaskType, parse_body, upsert_block
 from forge.core.team import Member, Team
 from forge.core.validate import Fields
 from forge.core.workspace import CurrentTask, write_current
@@ -273,3 +273,147 @@ def rebase_remote_task(world: World, user: str, issue: int, path: str = "src/web
     assert git.push(new, ref, lease=Lease(ref, old)).ok
     git.run("checkout", "--quiet", "main")
     return new
+
+
+@dataclass(frozen=True)
+class Stack:
+    """Task A in review and task B stacked on it (:func:`stacked_pair`)."""
+
+    a: int  # issue of A (M1-T01, zone api), claimed by ``dep_user``
+    b: int  # issue of B (M1-T02, ``b_zones``, depends_on M1-T01), claimed by ``user``
+    a_pr: int  # A's open pull request into main
+    a_tip: str  # A's branch tip B was stacked on
+    git: HookedGit  # ``user``'s clone, with task/<b> checked out
+
+
+def stacked_pair(
+    sw: SyncWorld,
+    *,
+    dep_user: str = "alice",
+    user: str = "bob",
+    a_files: Sequence[tuple[str, str]] = (("src/api/a.py", "a1\n"),),
+    b_zones: Sequence[str] = ("web", "docs"),
+) -> Stack:
+    """Build A (in review: one commit per ``a_files`` entry, pushed, PR open into main) and B,
+    claimed by ``user`` and stacked on A's tip.
+
+    B is claimed through the real ``forge next`` (as a task without dependencies), then its
+    claim commit is replayed onto ``origin/task/<a>`` with the dates kept and pushed with a
+    lease, and ``depends_on: [M1-T01]`` is set on its issue: the branch is then exactly what
+    ``forge next --stack`` makes (the claim commit's parent is A's tip, same trailers and
+    ``Forge-Run``, so the lease still names it).
+    """
+    a = sw.task("M1-T01", ["api"])
+    sw.claim(dep_user, a)
+    for path, content in a_files:
+        sw.commit(dep_user, path, content, f"feat: {path}")
+    a_tip = sw.push_task(dep_user, a)
+    a_pr = sw.github(dep_user).create_pull("[M1-T01] task", f"Closes #{a}", f"task/{a}", "main")
+    b = sw.task("M1-T02", list(b_zones))
+    git = sw.claim(user, b)
+    old = sw.remote_tip(b)
+    git.run(
+        "rebase",
+        "--quiet",
+        "--keep-empty",
+        "--committer-date-is-author-date",
+        "--onto",
+        f"origin/task/{a}",
+        "origin/main",
+        f"task/{b}",
+    )
+    new = git.rev_parse("HEAD")
+    assert new is not None and new != old
+    ref = f"refs/heads/task/{b}"
+    assert git.push(new, ref, lease=Lease(ref, old)).ok
+    git.fetch()
+    issue = sw.fake.get_issue(b)
+    meta = parse_body(issue.body, issue_number=b, milestone=issue.milestone)
+    assert meta is not None
+    sw.fake.update_issue(
+        b, body=upsert_block(issue.body, replace(meta, depends_on=("M1-T01",)), issue_number=b)
+    )
+    return Stack(a=a, b=b, a_pr=a_pr.number, a_tip=a_tip, git=git)
+
+
+def amend_dep(sw: SyncWorld, st: Stack, path: str, content: str, user: str = "alice") -> str:
+    """Amend the tip commit of ``task/<a>`` in ``user``'s clone and force-push it (with lease)."""
+    git = sw.world.git(user)
+    old = sw.remote_tip(st.a)
+    assert old is not None
+    (git.cwd / path).write_text(content)
+    git.add([path])
+    git.run("commit", "--quiet", "--amend", "--no-edit")
+    new = git.rev_parse("HEAD")
+    assert new is not None
+    ref = f"refs/heads/task/{st.a}"
+    assert git.push(new, ref, lease=Lease(ref, old)).ok
+    return new
+
+
+def land_dep(sw: SyncWorld, st: Stack, how: str) -> str:
+    """Merge A's PR into main as GitHub would (``squash`` or ``merge``), close A's issue
+    (``Closes #a``) and delete ``task/<a>``; return the new main tip."""
+    lead = sw.world.git("lead")
+    lead.fetch()
+    lead.run("checkout", "--quiet", "-B", "main", "origin/main")
+    if how == "squash":
+        lead.run("merge", "--quiet", "--squash", f"origin/task/{st.a}")
+        sha = lead.commit(f"feat: M1-T01 (#{st.a_pr})")
+    else:
+        lead.run("merge", "--quiet", "--no-ff", "-m", "Merge M1-T01", f"origin/task/{st.a}")
+        merged = lead.rev_parse("HEAD")
+        assert merged is not None
+        sha = merged
+    assert lead.push("refs/heads/main", "refs/heads/main").ok
+    sw.fake.fake_merge_pull(st.a_pr, merge_commit_sha=sha)
+    assert sw.fake.get_issue(st.a).state == "closed"
+    sw.world.git_world.remote_git.run("update-ref", "-d", f"refs/heads/task/{st.a}")
+    return sha
+
+
+@dataclass(frozen=True)
+class Reopened:
+    """Task A merged then reopened, and task B (never stacked) claimed after A's merge."""
+
+    a: int  # issue of A (M1-T01, zone api), reopened
+    b: int  # issue of B (M1-T02, ``web``/``docs``, depends_on M1-T01), claimed by ``user``
+    a_tip: str  # A's branch tip, squash-merged into main
+    squash: str  # main's tip after A's merge, where B's claim was made
+    a_pr: int | None  # A's new open pull request (``in_review``), else ``None``
+    git: HookedGit  # ``user``'s clone, with task/<b> checked out
+
+
+def reopened_dependency(
+    sw: SyncWorld, *, in_review: bool, dep_user: str = "alice", user: str = "bob"
+) -> Reopened:
+    """A is claimed, squash-merged (its issue closed, its branch deleted); B depends on A and
+    is claimed on main's tip by ``user`` (a plain claim: A is closed). Then A's issue is
+    reopened. With ``in_review`` its branch is pushed again at the old tip and a new pull
+    request is opened from it: A is back in review, but B was never stacked on it.
+    """
+    a = sw.task("M1-T01", ["api"])
+    sw.claim(dep_user, a)
+    sw.commit(dep_user, "src/api/a.py", "a1\n", "feat: a")
+    a_tip = sw.push_task(dep_user, a)
+    pr = sw.github(dep_user).create_pull("[M1-T01] task", f"Closes #{a}", f"task/{a}", "main")
+    lead = sw.world.git("lead")
+    lead.fetch()
+    lead.run("checkout", "--quiet", "-B", "main", "origin/main")
+    lead.run("merge", "--quiet", "--squash", f"origin/task/{a}")
+    squash = lead.commit(f"feat: M1-T01 (#{pr.number})")
+    assert lead.push("refs/heads/main", "refs/heads/main").ok
+    sw.fake.fake_merge_pull(pr.number, merge_commit_sha=squash)
+    assert sw.fake.get_issue(a).state == "closed"
+    remote = sw.world.git_world.remote_git
+    remote.run("update-ref", "-d", f"refs/heads/task/{a}")
+    b = sw.task("M1-T02", ["web", "docs"], deps=["M1-T01"])
+    git = sw.claim(user, b)
+    sw.fake.update_issue(a, state="open")
+    a_pr = None
+    if in_review:
+        remote.run("update-ref", f"refs/heads/task/{a}", a_tip)
+        again = sw.github(dep_user).create_pull("[M1-T01] fix", f"Closes #{a}", f"task/{a}", "main")
+        a_pr = again.number
+    git.fetch()
+    return Reopened(a=a, b=b, a_tip=a_tip, squash=squash, a_pr=a_pr, git=git)

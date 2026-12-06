@@ -117,6 +117,13 @@ def render_ship(data: dict[str, Any]) -> str:
     if pr:
         draft = " (draft)" if pr["draft"] else ""
         console.print(f"  PR #{pr['number']}{draft}: {pr['url']}")
+    stacked = data.get("stacked_on")
+    if stacked:
+        below = f", pull request #{stacked['pr']}" if stacked.get("pr") else ""
+        console.print(
+            f"  Stacked on {stacked['id']} (#{stacked['issue']}{below}): "
+            f"targets {pr['base'] if pr else 'its branch'}, no reviewers until it merges"
+        )
     _render_checks(console, data["checks"])
     files = data.get("out_of_zone") or []
     if files:

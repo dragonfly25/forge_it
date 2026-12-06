@@ -291,6 +291,45 @@ def test_pull_create_update_list(gh: FakeGitHub) -> None:
     assert gh.get_pull(pr.number) == updated
 
 
+def test_update_pull_changes_the_base(gh: FakeGitHub) -> None:
+    pr = gh.create_pull("p", "body", "task/2", "task/1", draft=True)
+    updated = gh.update_pull(pr.number, base="main")
+    assert (updated.base, updated.body, updated.title, updated.draft) == (
+        "main",
+        "body",
+        "p",
+        True,
+    )
+    assert gh.get_pull(pr.number).base == "main"
+    assert [p.number for p in gh.list_pulls(head="task/2", base="main")] == [pr.number]
+    assert gh.update_pull(pr.number, base="main") == updated  # same base: no-op
+
+
+def test_update_pull_base_refusals_change_nothing(gh: FakeGitHub) -> None:
+    first = gh.create_pull("p", "", "task/2", "task/1")
+    other = gh.create_pull("q", "", "task/2", "main")
+    with pytest.raises(GitHubError, match="already exists") as exc:
+        gh.update_pull(first.number, base="main", body="changed")
+    assert exc.value.status == 422
+    assert gh.get_pull(first.number) == first
+    with pytest.raises(GitHubError):
+        gh.update_pull(first.number, base="task/2")
+    gh.fake_close_pull(other.number)
+    closed = gh.fake_close_pull(first.number)
+    with pytest.raises(GitHubError, match="closed"):
+        gh.update_pull(first.number, base="develop")
+    assert gh.get_pull(first.number) == closed
+
+
+def test_mark_pull_ready_clears_draft_and_is_idempotent(gh: FakeGitHub) -> None:
+    pr = gh.create_pull("p", "body", "task/1", "main", draft=True)
+    ready = gh.mark_pull_ready(pr.number)
+    assert not ready.draft and gh.get_pull(pr.number) == ready
+    assert gh.mark_pull_ready(pr.number) == ready
+    with pytest.raises(GitHubError):
+        gh.mark_pull_ready(999)
+
+
 def test_duplicate_open_pull_is_rejected(gh: FakeGitHub) -> None:
     gh.create_pull("p", "", "task/1", "main")
     with pytest.raises(GitHubError, match="already exists"):

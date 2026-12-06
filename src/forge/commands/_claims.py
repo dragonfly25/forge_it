@@ -20,7 +20,7 @@ from forge import __version__
 from forge.commands._context import AppContext, load_context
 from forge.commands._output import GlobalOptions
 from forge.core import adapters
-from forge.core.claim import ClaimContext, Claimed, NextOutcome
+from forge.core.claim import ClaimContext, Claimed, NextOutcome, Restack
 from forge.core.config import DelegationMode, ForgeConfig, check_cli_version
 from forge.core.context import (
     TaskContext,
@@ -41,9 +41,11 @@ from forge.core.workspace import (
     TaskLocation,
     Workspace,
     find_current_task,
+    main_worktree_root,
     prepare_workspace,
     read_current,
     task_worktrees,
+    worktree_path,
     write_current,
 )
 from forge.core.zones import ZonesConfig, load_zones
@@ -474,11 +476,39 @@ def render_subagents(worktree: Path, profile: Profile, config: ForgeConfig, resu
         result.warn(warning)
 
 
+def restack_worktrees(
+    app: AppContext, profile: Profile, restack: Sequence[Restack]
+) -> list[Restack]:
+    """Fill in the worktree of each restack notice (ADR 0025 §4).
+
+    The worktree registered on ``task/<n>`` when there is one; else, with worktrees
+    enabled, the path the claim worktree has (``<worktrees_dir>/task-<n>``) when that
+    directory exists; else ``None``. Any git problem leaves the worktrees unknown.
+    """
+    if not restack:
+        return []
+    try:
+        registered = dict(task_worktrees(app.git))
+        root = main_worktree_root(app.git, app.root)
+    except ForgeError:
+        return list(restack)
+    found: list[Restack] = []
+    for item in restack:
+        path = registered.get(item.issue)
+        if path is None and app.config.worktrees.enabled:
+            default = worktree_path(root, item.issue, profile.worktrees_dir)
+            path = default if default.is_dir() else None
+        found.append(replace(item, worktree=path))
+    return found
+
+
 def outcome_result(outcome: NextOutcome) -> Result:
     """Turn a :class:`NextOutcome` into a result: its code, data and messages."""
     result = Result(code=outcome.code, data=outcome.to_data())
     for text in outcome.info:
         result.info(text)
+    for item in outcome.restack:
+        result.info(item.message())
     for text in outcome.warnings:
         result.warn(text)
     if outcome.code == ExitCode.NOTHING_AVAILABLE and outcome.reason:
@@ -503,6 +533,7 @@ def claim_command(
     profile, agent = load_profile_and_agent(opts)
     ctx = claim_context(app, profile, agent, load_zones(app.root))
     outcome = run(ctx)
+    outcome.restack = restack_worktrees(app, profile, outcome.restack)
     result = outcome_result(outcome)
     profile_messages(result, profile, agent, app)
     claimed = outcome.claimed
@@ -550,6 +581,9 @@ def render_claim(result: Result, rendered: Rendered) -> str:
         )
         for c in candidates:
             extra = " reclaim" if c["reclaim"] else (" resume" if c["resume"] else "")
+            if c.get("stacked"):
+                on = ", ".join(f"#{d['issue']} {d['id']}" for d in c.get("stacked_on") or [])
+                extra += f" stacked on {on}"
             lines.append(
                 f"  #{c['issue']} {c['id']} [{c['status']}] wave {c['wave']} size {c['size']} "
                 f"tier {c['tier']} zones {', '.join(c['zones']) or '-'}{extra}"
@@ -562,6 +596,9 @@ def render_claim(result: Result, rendered: Rendered) -> str:
             f"{how} #{claimed['issue']} {claimed['id']} on {claimed['branch']} as "
             f"{claimed['login']} (agent {claimed['agent']})"
         )
+        if claimed.get("stacked_on"):
+            on = ", ".join(f"#{d['issue']} {d['id']}" for d in claimed["stacked_on"])
+            lines.append(f"Stacked on {on} (still in review): its pull request opens as a draft")
         workspace = data.get("workspace")
         if workspace:
             where = "in place" if workspace["in_place"] else "worktree"
@@ -573,4 +610,13 @@ def render_claim(result: Result, rendered: Rendered) -> str:
     excluded = data.get("excluded") or {}
     if excluded and claimed is None:
         lines.append("Excluded: " + ", ".join(f"{k} {v}" for k, v in excluded.items()))
+    restack = data.get("restack") or []
+    if restack:
+        lines.append("Stacked pull requests ready to restack (dependencies merged):")
+        for r in restack:
+            where = r["worktree"] or f"a checkout of task/{r['issue']}"
+            lines.append(
+                f"  #{r['pr']} {r['id']} (issue #{r['issue']}): run `forge sync` then "
+                f"`forge ship` in {where}"
+            )
     return "\n".join(lines)

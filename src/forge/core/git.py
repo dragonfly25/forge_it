@@ -1133,8 +1133,14 @@ class Git:
         rerere: bool = False,
         keep_empty: bool = False,
         committer_date_is_author_date: bool = False,
+        upstream: str | None = None,
     ) -> RebaseResult:
         """Rebase the current branch onto ``onto``.
+
+        Without ``upstream`` this is ``git rebase <onto>``: the commits of the branch that
+        ``onto`` lacks are replayed. With ``upstream`` it is ``git rebase --onto <onto>
+        <upstream>``: only the commits in ``upstream..HEAD`` are replayed, whatever ``onto``
+        contains (used for stacked tasks, ADR 0025).
 
         ``rerere`` enables recorded resolutions for this command only
         (``-c rerere.enabled=true -c rerere.autoupdate=true``); ``keep_empty`` keeps commits
@@ -1150,7 +1156,10 @@ class Git:
             args.append("--keep-empty")
         if committer_date_is_author_date:
             args.append("--committer-date-is-author-date")
-        args.append(onto)
+        if upstream is None:
+            args.append(onto)
+        else:
+            args += ["--onto", onto, upstream]
         return self._rebase_step(tuple(args))
 
     def rebase_continue(self, *, rerere: bool = False) -> RebaseResult:

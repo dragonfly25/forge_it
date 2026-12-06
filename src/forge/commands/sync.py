@@ -207,7 +207,11 @@ def _render_headline(console: Console, data: dict[str, Any]) -> None:
     console.print(line)
     details = []
     if data.get("onto"):
-        details.append(f"onto {_short(data['onto'])}")
+        where = f"{data['onto_ref']} " if data.get("onto_ref") else ""
+        details.append(f"onto {where}{_short(data['onto'])}")
+    stacked = data.get("stacked_on")
+    if stacked:
+        details.append(f"stacked on {stacked['id']} #{stacked['issue']}")
     if data.get("head"):
         details.append(f"head {_short(data['head'])}")
     if data.get("rebased"):

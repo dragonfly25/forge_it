@@ -9,15 +9,23 @@ Flow of :func:`ship` (each step stops the run on failure, nothing later is touch
 2. **checks** (kickoff B7): skipped when the newest ``sync-log.json`` entry of the task has
    ``checks_passed: true`` for the current HEAD; otherwise ``config.checks`` run, and a failure
    is exit 2 with the same check report as sync;
-3. **zones**: the files changed in ``merge-base(HEAD, origin/<default>)..HEAD``. Files outside
+3. **zones**: the files changed by the task's own commits (from the fork point, ADR 0025;
+   ``merge-base(HEAD, origin/<default>)..HEAD`` for a task never stacked). Files outside
    the task's zones are listed in the PR (with their zone, or ``unzoned``) and warned about;
    with ``unzoned: error`` an unzoned file is exit 2 before the PR is touched;
 4. **pull request** from ``task/<n>`` into the default branch: created with the Forge block
    followed by the repository's PR template (``--draft`` applies here only), or updated by
-   rewriting only the Forge block (:mod:`forge.core.pr_body`); the title is the issue title;
+   rewriting only the Forge block (:mod:`forge.core.pr_body`); the title is the issue title.
+   The open PR is found by its head alone, whatever its base. A **stacked** task (the sync
+   rebased it onto a dependency in review, ADR 0025 §3) targets ``task/<base>`` instead, is
+   always created as a draft and carries the stacked note at the top of its body. Once it is
+   no longer stacked, ship retargets the PR to the default branch and, when its body carries
+   the stacked marker, marks it ready for review, then removes the note (in that order, so an
+   interrupted run is completed by the next one);
 5. **issue**: ``status:in-review`` through the label diff, then the lease heartbeat;
 6. **reviewers** (:func:`forge.core.reviewers.select_reviewers`): topped up to
-   ``review.required_approvals``, never removed.
+   ``review.required_approvals``, never removed. None are requested while stacked: the PR is
+   reviewed once the dependency below it has merged.
 
 Every step is idempotent, so re-running ship converges on one PR, one block and no duplicate
 review requests. Core never prints: callers render :class:`ShipOutcome`.
@@ -52,11 +60,13 @@ from forge.core.presets import Preset
 from forge.core.profile import Profile
 from forge.core.refresh import ensure_labels
 from forge.core.reviewers import ReviewerSelection, select_reviewers
+from forge.core.stack import StackDep, fork_point, stacked_note, stacked_on, strip_stacked_note
 from forge.core.sync import (
     BACKUP_PREFIX,
     CheckRun,
     SyncContext,
     SyncOutcome,
+    own_start,
     read_sync_log,
     run_checks,
     sync,
@@ -112,6 +122,8 @@ class ShipOutcome:
     heartbeat_at: str | None = None
     reviewers: ReviewerSelection | None = None
     requested: list[str] = field(default_factory=list)
+    stacked_on: StackDep | None = None
+    stacked_pr: int | None = None
     messages: list[Message] = field(default_factory=list)
 
     def info(self, text: str, hint: str | None = None) -> None:
@@ -147,12 +159,16 @@ class ShipOutcome:
                 "number": pr.number,
                 "url": pr.url,
                 "title": pr.title,
+                "base": pr.base,
                 "draft": pr.draft,
                 "created": self.outcome == "created",
                 "body_changed": self.body_changed,
             },
             "labels": {"added": self.labels_added, "removed": self.labels_removed},
             "heartbeat_at": self.heartbeat_at,
+            "stacked_on": None
+            if self.stacked_on is None
+            else {**self.stacked_on.to_data(), "pr": self.stacked_pr},
             "reviewers": None
             if self.reviewers is None
             else {**self.reviewers.to_data(), "requested": list(self.requested)},
@@ -176,10 +192,18 @@ def _checks_cover(entries: list[dict[str, Any]], issue: int, head: str) -> bool:
     return newest.get("checks_passed") is True and newest.get("checked_head") == head
 
 
-def changed_files(ctx: SyncContext, head: str) -> list[str]:
-    """Files changed in ``merge-base(head, origin/<default>)..head``."""
+def changed_files(ctx: SyncContext, head: str, task_id: str | None = None) -> list[str]:
+    """Files changed by the task's own commits on ``head``.
+
+    Without ``task_id``: ``merge-base(head, origin/<default>)..head``. With it, the range
+    starts at the task's fork point (:func:`forge.core.stack.fork_point`), so the files of
+    the dependencies a stacked task builds on are not counted (ADR 0025 §3); for a task that
+    was never stacked the two ranges are the same.
+    """
     onto = f"refs/remotes/{ctx.remote}/{ctx.config.project.default_branch}"
     base = ctx.git.merge_base(head, onto)
+    if task_id is not None:
+        base = own_start(ctx.git, fork_point(ctx.git, onto, head, task_id), base)
     return sorted(ctx.git.diff_names(base, head))
 
 
@@ -265,6 +289,11 @@ def _recorded_override(ctx: ShipContext, meta: TaskMetadata) -> DelegationMode |
     return current.delegation_override
 
 
+def _with_note(body: str, note: str) -> str:
+    """``body`` with the stacked note (and a blank line) at the top, replacing any older one."""
+    return note + "\n" + strip_stacked_note(body)
+
+
 def _upsert_pull(
     github: GitHubClient,
     *,
@@ -275,17 +304,30 @@ def _upsert_pull(
     template: str | None,
     draft: bool,
     out: ShipOutcome,
+    note: str | None = None,
 ) -> PullRequest:
-    existing = github.list_pulls(state="open", head=branch, base=base)
+    """Create or update the task's pull request into ``base``.
+
+    ``note`` is the stacked note (ADR 0025 §3): set while the task is stacked, ``None``
+    otherwise. The open pull request is found by its head alone (any base), so no second one
+    is opened when its base differs; with several, the one into ``base`` (else the oldest) is
+    used. An update runs, in order: retarget to ``base``, mark ready for review (no longer
+    stacked, stacked marker present, a draft, no ``--draft``), then the title and body.
+    """
+    stacked = note is not None
+    existing = github.list_pulls(state="open", head=branch)
     if not existing:
+        body = initial_body(block, template)
+        if note is not None:
+            body = _with_note(body, note)
         try:
-            pr = github.create_pull(title, initial_body(block, template), branch, base, draft=draft)
+            pr = github.create_pull(title, body, branch, base, draft=draft or stacked)
         except GitHubError as exc:
             # GitHub refuses (422) a second pull request for the same head and base: another
             # ship opened it concurrently. Re-read it and update it instead.
             if exc.status != 422:
                 raise
-            existing = github.list_pulls(state="open", head=branch, base=base)
+            existing = github.list_pulls(state="open", head=branch)
             if not existing:
                 raise
             out.warn(
@@ -295,23 +337,58 @@ def _upsert_pull(
         else:
             out.outcome = "created"
             out.body_changed = True
-            out.info(f"opened pull request #{pr.number}" + (" as a draft" if draft else ""))
+            if stacked:
+                out.info(f"opened pull request #{pr.number} as a draft into {base} (stacked)")
+            else:
+                out.info(f"opened pull request #{pr.number}" + (" as a draft" if draft else ""))
             return pr
-    pr = existing[0]
+    matching = [p for p in existing if p.base == base]
+    pr = (matching or existing)[0]
+    if len(existing) > 1:
+        out.warn(
+            f"{len(existing)} open pull requests from {branch}: "
+            + ", ".join(f"#{p.number} into {p.base}" for p in existing)
+            + f"; updating #{pr.number}",
+            hint="close the others on GitHub",
+        )
     out.outcome = "updated"
-    if draft and not pr.draft:
+    if pr.base != base:
+        old_base = pr.base
+        pr = github.update_pull(pr.number, base=base)
+        out.info(f"pull request #{pr.number} retargeted from {old_base} to {base}")
+    marked = stacked_on(pr.body) is not None
+    if stacked:
+        if not pr.draft:
+            out.warn(
+                f"pull request #{pr.number} is stacked on {base} but is not a draft",
+                hint="convert it to a draft on GitHub: it can be reviewed only once the "
+                "pull request below it has merged",
+            )
+    elif marked and pr.draft:
+        if draft:
+            out.info(f"--draft: pull request #{pr.number} stays a draft")
+        else:
+            pr = github.mark_pull_ready(pr.number)
+            out.info(f"pull request #{pr.number} is no longer stacked: marked ready for review")
+    elif draft and not pr.draft:
         out.warn(
             f"--draft ignored: pull request #{pr.number} already exists (ship never "
-            "changes its draft state)"
+            "turns a pull request back into a draft)"
         )
-    body = update_body(pr.body, block)
-    if body != pr.body or title != pr.title:
+    old_body = pr.body
+    body = update_body(old_body, block)
+    if note is not None:
+        if not body.startswith(note + "\n"):
+            body = _with_note(body, note)
+    elif marked:
+        body = strip_stacked_note(body)
+    if body != old_body or title != pr.title:
         pr = github.update_pull(
             pr.number,
             title=title if title != pr.title else None,
-            body=body if body != pr.body else None,
+            body=body if body != old_body else None,
         )
-        out.body_changed = body != existing[0].body
+        out.body_changed = body != old_body
         out.info(f"updated pull request #{pr.number}")
     else:
         out.info(f"pull request #{pr.number} is already up to date")
@@ -424,7 +501,7 @@ def ship(ctx: ShipContext, options: ShipOptions | None = None) -> ShipOutcome:
     # 3. zones
     record = load_task(sctx.github, issue)
     meta = record.meta
-    out.out_of_zone = classify_files(changed_files(sctx, head), sctx.zones, meta.zones)
+    out.out_of_zone = classify_files(changed_files(sctx, head, meta.id), sctx.zones, meta.zones)
     unzoned = [f.path for f in out.out_of_zone if f.unzoned]
     outside = [f for f in out.out_of_zone if not f.unzoned]
     if unzoned and sctx.zones.unzoned == "error":
@@ -457,15 +534,25 @@ def ship(ctx: ShipContext, options: ShipOptions | None = None) -> ShipOutcome:
             agent=agent_info(ctx, meta),
         )
     )
+    stacked = synced.stacked_on
+    note: str | None = None
+    base = sctx.config.project.default_branch
+    if stacked is not None:
+        base = TaskMetadata.branch_name(stacked.issue)
+        below = sctx.github.list_pulls(state="open", head=base)
+        out.stacked_on = stacked
+        out.stacked_pr = below[0].number if below else None
+        note = stacked_note(stacked.issue, stacked.task_id, out.stacked_pr)
     pr = _upsert_pull(
         sctx.github,
         branch=TaskMetadata.branch_name(issue),
-        base=sctx.config.project.default_branch,
+        base=base,
         title=record.issue.title,
         block=block,
         template=read_template(root),
         draft=opts.draft,
         out=out,
+        note=note,
     )
     out.pr = pr
 
@@ -486,5 +573,14 @@ def ship(ctx: ShipContext, options: ShipOptions | None = None) -> ShipOutcome:
     out.heartbeat_at = format_time(beat.heartbeat_at)
 
     # 6. reviewers
+    if stacked is not None:
+        below_pr = f"pull request #{out.stacked_pr}" if out.stacked_pr else "its pull request"
+        out.info(
+            f"no reviewers requested: #{pr.number} is stacked on {stacked.task_id} "
+            f"(#{stacked.issue}) and stays a draft until {below_pr} merges",
+            hint="after that merge, run `forge sync` then `forge ship` in this worktree: "
+            "the pull request is retargeted, marked ready and reviewers are requested",
+        )
+        return out
     _request_reviewers(sctx, pr, issue, out)
     return out

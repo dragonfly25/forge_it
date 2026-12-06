@@ -81,7 +81,7 @@ Open your agent in the repository and run `/forge-status` (Claude), `$forge-stat
 
 Run `/forge-next`. Forge picks the best available task for you and claims it. The claim is exclusive: nobody else can take the task, or work in its zones, while you hold it.
 
-The agent shows the task, its zones and an implementation outline. Read it. Reply "go" when you agree, or tell it what to change. It does not write code before you confirm.
+The agent shows the task, its zones and an implementation outline. Read it. Reply "go" when you agree, or tell it what to change. It does not write code before you confirm. If every open task waits for a pull request in review, it offers to build on that work (`/forge-next --stack`): see the FAQ.
 
 The task lives in its own worktree, in the folder `<repo>-worktrees/task-<n>`. Work there.
 
