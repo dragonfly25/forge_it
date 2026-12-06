@@ -1474,7 +1474,12 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
     own = sorted((v for v in snap.views.values() if _mine(v)), key=lambda v: v.issue)
     incomplete = _incomplete(snap)
     outcome = NextOutcome(ExitCode.OK, dry_run=opts.dry_run, restack=restack)
-    outcome.info = [f"you already hold #{v.issue} ({v.task_id})" for v in own if _complete(v)]
+    # A task of mine with an open pull request is shipped: it is not held work to finish.
+    outcome.info = [
+        f"you already hold #{v.issue} ({v.task_id})"
+        for v in own
+        if _complete(v) and not v.has_open_pr
+    ]
     index = _Index(ctx.github, gh.records)
     run_id = ctx.run_id()
     if not opts.dry_run:

@@ -664,6 +664,18 @@ def test_open_pr_holds_zones_even_when_stale(world: World) -> None:
     assert outcome.claimed is not None and outcome.claimed.issue == free
 
 
+def test_my_shipped_task_is_not_reported_as_held(world: World) -> None:
+    """A task of mine in review is shipped work, not held work (auto mode reads this message)."""
+    shipped = world.task("M1-T01", ["api"])
+    first = run(world.ctx("alice"))
+    assert first.claimed is not None and first.claimed.issue == shipped
+    world.fake.create_pull("M1-T01", f"Closes #{shipped}", f"task/{shipped}", "main")
+    world.task("M1-T02", ["web"])
+    second = run(world.ctx("alice"), dry_run=True)
+    assert not any("you already hold" in text for text in second.info)
+    assert [c.view.task_id for c in second.candidates] == ["M1-T02"]
+
+
 def test_live_claim_holds_zones_stale_does_not(world: World) -> None:
     live = world.task("M1-T01", ["api"])
     world.push_event("carol", live, claim_of("M1-T01", "carol"), T0 - timedelta(hours=1))

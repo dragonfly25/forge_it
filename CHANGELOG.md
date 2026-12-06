@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Fixed
+
+- `forge next` no longer reports a task of yours that is in review (open pull request) as "you already hold #n". `/forge-next auto` reads that message as unfinished work, so it would ship the same task again instead of claiming the next one.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

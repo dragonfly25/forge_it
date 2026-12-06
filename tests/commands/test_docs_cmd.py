@@ -25,7 +25,7 @@ VALUES = InitValues(
     repo="acme/shop",
     default_branch="main",
     forge_version=">=0.4,<0.5",
-    forge_install_ref="v0.4.0",
+    forge_install_ref="v0.4.1",
     github_login="alice",
 )
 

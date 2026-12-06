@@ -427,7 +427,7 @@ def test_run_setup_enables_longpaths_on_windows_only(
 
 def test_forge_version_mismatch_is_warning() -> None:
     target = SetupTarget(repo_root=Path("."), config=make_config())
-    check = one(project_checks(target, None, make_env(cli_version="0.4.0")), "forge_version")
+    check = one(project_checks(target, None, make_env(cli_version="0.4.1")), "forge_version")
     assert not check.ok and check.level is Level.WARNING and check.fix
     ok = one(project_checks(target, None, make_env(cli_version="0.1.0.dev0")), "forge_version")
     assert ok.ok
