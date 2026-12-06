@@ -45,6 +45,8 @@ This document is the source of truth for building Forge. When something here is 
 | Claim | Taking ownership of a task, made atomic through a compare-and-swap push on the task branch |
 | Lease | How long a claim stays valid without activity (default 24h) |
 | Wave | A set of tasks that can run in parallel (same depth in the dependency graph) |
+| Stacked task | A `blocked` task claimed with `forge next --stack` while every open dependency is in review. Its branch starts from the stack base, and its draft PR targets the base's branch ([ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)) |
+| Stack base | The task branch tip, among the dependencies in review, that contains all the others (§8.1) |
 | Lead | The milestone lead: plans, approves the plan, triages proposals, decides escalations. Rotates per milestone |
 | Tier | The model strength a task needs: `strong`, `standard`, `light` |
 | Handoff | A structured note that lets another person/account/provider resume a task |
@@ -329,6 +331,7 @@ any ──(conflict escalation)──▶ + label blocked:conflict
 
 - Labels are a **view** for humans. Forge always recomputes truth from: issue open/closed, metadata block, task branch existence and tip, assignee, and comments. `forge refresh` (also run by the radar workflow) re-aligns labels.
 - `blocked` = at least one `depends_on` task is not closed. Closing an issue (merge with `Closes #n`) unblocks dependents on the next refresh.
+- A blocked task may still be claimed as a **stacked task** with `forge next --stack` when every dependency that is not closed is in review (§8.1, [ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)). Once claimed it follows the usual transitions (`in-progress`, `in-review`). `forge next` never claims a blocked task without `--stack`.
 
 ### 7.3 Branch naming
 
@@ -343,9 +346,15 @@ any ──(conflict escalation)──▶ + label blocked:conflict
 
 Selection:
 1. `git fetch`; load open `forge:task` issues of the active milestones.
-2. Candidates = not `proposed`, deps all closed, no live claim (no branch, or branch whose claim is stale and `--reclaim` was passed), zones not overlapping any in-progress task.
+2. Candidates = not `proposed`, deps all closed (or the task is stackable and `--stack` was passed, see 5), no live claim (no branch, or branch whose claim is stale and `--reclaim` was passed), zones not overlapping any in-progress task.
 3. Order: `handoff` tasks first; then milestone order (roadmap), wave, size (S before M), issue number. Skip tasks whose `tier` the active agent cannot serve unless `--any-tier`.
 4. `--task <id|#n>` claims a specific task (still subject to the checks).
+5. **Stackable tasks** ([ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)). A task is *stackable* when it is `blocked`, its milestone is active, every dependency that is not closed is in review (an open PR from `task/<dep>`, with `origin/task/<dep>` fetched), and the tips of those branches are ordered by ancestry: one tip, the **stack base**, contains all the others. All other rules of this section still apply.
+   - Without `--stack`, a stackable task is excluded with the reason `stackable`. Its detail names the dependencies in review and says to claim it with `--stack`. A blocked task that is not stackable keeps the reason `blocked`; if the tips diverge, the detail says the dependencies in review are on separate branches.
+   - With `--stack` (also accepted with `--dry-run` and `--task`), stackable tasks are candidates. They come after every non-stacked candidate, then in the usual order. A ready task is always preferred.
+   - **Zone rule.** A holder whose task branch tip is an ancestor of the stack base does not count against a stacked candidate: its changes are already under the base. Every other holder counts as usual.
+   - **Claim parent.** The claim commit's parent is the stack base tip instead of `origin/<default_branch>`. The claim JSON `data` gains `stacked_on`, a list of `{issue, id}` (empty when not stacked), and `stack_base`, an object `{issue, id, branch}` (or null). `forge task show --json` carries `stack_base` too. The agent uses it as the self-review range: `git diff origin/<stack_base.branch>...HEAD`.
+   - **Restack notice.** `forge next` (claim or dry run) adds `data.restack`: the caller's open stacked PRs (stacked marker in the body) whose dependencies are now all closed, each as `{issue, id, pr, worktree}`, plus one info message per PR saying to run `forge sync` then `forge ship` in that worktree. The CLI does nothing else with them.
 
 Claim (compare-and-swap, works on any git remote):
 1. Create an empty **claim commit** whose parent is the expected tip:
@@ -470,7 +479,8 @@ Errors (exit 1):
 Warnings:
 - two tasks in the same wave overlapping by zone (suggest: add a dependency or split zones);
 - acceptance criteria in the milestone specs not covered by any task;
-- waves with fewer tasks than active team members (parallelism report).
+- waves with fewer tasks than active team members (parallelism report);
+- `bottleneck` ([ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)): a task whose transitive dependents are at least half of the milestone's other tasks, in a milestone of at least 6 tasks. Only the topmost task of a chain of bottlenecks is warned (a task none of whose transitive dependencies is warned). The hint: keep the task small and review it first (or have the lead merge it before the milestone opens to the team), split it if possible, and let developers use `forge next --stack` meanwhile.
 
 Output: the waves (topological levels) with task ids, and the coverage matrix AC → tasks.
 
@@ -573,6 +583,12 @@ Manually; automatically at the start of `forge ship`; when `forge status` report
 
 `forge sync --abort` restores the backup ref.
 
+Note: [ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md) changes steps 2 and 3 for stacked tasks and adds one rule on stale claims.
+- **Upstream.** Sync computes the task's upstream on every run. A task counts as stacked only when its fork point is not an ancestor of the default branch (its branch carries another branch's commits under its own). While a stacked task has at least one dependency that is not closed, the upstream is the stack base (`refs/remotes/origin/task/<base>`, computed as in §8.1). If an unclosed dependency is no longer in review (its PR was closed without a merge, or its branch is gone), sync stops with exit code 5 and says to wait for the dependency or escalate. Otherwise the upstream is `origin/<default>`, as before. A task that was never stacked keeps syncing onto the default branch even if a dependency is reopened (warning only).
+- **Fork point.** The parent of the oldest commit between the merge base with the default branch and `HEAD` whose `Forge-Task` trailer names this task. For a task that was never stacked it is the merge base. If the fork point is an ancestor of the upstream, sync runs `git rebase <upstream>`. Otherwise it runs `git rebase --onto <upstream> <fork>`, which replays only the task's own commits. This covers a dependency that was squash-merged, rebased or amended after review.
+- The classification in step 2 uses the task's own files (`fork..HEAD` plus uncommitted changes). `sync.json` records `onto` and `fork`, so `--continue` and `--abort` stay correct.
+- **Stale claim.** A stale claim of mine whose branch has my open PR may be synced: the open PR holds the zones (§8.1) and `forge next` never reclaims a task in review. A stale claim without an open PR is still refused.
+
 ### 10.3 Agent rules for resolving conflicts (in `/sync` prompt and `.forge/rules.md`)
 - Both intents must survive. The default-branch side is already reviewed: adapt **your** code to it.
 - Before resolving, read the upstream PR/issue/spec that introduced the change (paths given in `sync.json`).
@@ -598,6 +614,10 @@ Zones in planning → no overlapping claims → contract-first waves → frequen
 3. Computes files outside the task's zones → listed in the PR as "Out-of-zone changes" (warning).
 4. Creates or updates the PR from `task/<n>` with the project PR template: `Closes #<n>`, task id, AC checklist from `covers`, `done_when` checklist, out-of-zone changes, conflict resolutions from the sync log, agent id, its providers and the resolved tier → model map (§6.5).
 5. Sets `status:in-review`, requests reviewers: when `review.cross_provider` is true, prefer members (from `team.yml`) whose providers do not overlap with the author's active agent `providers`, then members with partial overlap; otherwise any other member. The PR body records the author agent's `providers`.
+
+Note: [ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md) adds stacked tasks.
+- **Still stacked** (a dependency is not closed): the PR targets `task/<base>` and is always a draft. Its body carries `<!-- forge:stacked-on #<issue> -->` and a sentence saying it is stacked on the dependency's PR and will be retargeted after that PR merges. No reviewers are requested. The issue gets `status:in-review` as usual. The changed files and the zone check use `fork..HEAD` (§10.2), so the dependency's files are not listed as out-of-zone.
+- **No longer stacked** (every dependency is closed): ship finds the open PR by head alone, whatever its base. If the base is not the default branch, it changes the base to the default branch. If the body carries the stacked marker, ship removes the marker and the sentence, marks the PR ready for review and requests reviewers. A draft made with `--draft` (no marker) stays a draft. `forge ship --draft` on a stacked PR whose dependencies have merged retargets it but leaves it a draft and removes the stacked note, so `forge next` stops listing it for restack. The user makes it ready by hand.
 
 ### 11.2 `forge review <pr>`
 Prints the review context (diff, task metadata, spec excerpts, zone check, CI status) for the agent. The `/review` prompt checks ACs, `done_when`, zone discipline, tests, contract respect, then submits via `forge review <pr> --submit approve|request-changes --body-file <f>` (wrapper over `gh pr review`).
@@ -641,7 +661,7 @@ Each prompt must: state its goal; list the exact `forge` calls with `--json`; de
 | `/configure` | lead | Read the codebase; propose `checks`, `setup.commands`, zones and team; write them after the lead agrees; run `forge config validate`; open a PR (see [ADR 0018](decisions/0018-guided-project-configuration.md)) |
 | `/plan` | lead | §9.6 (the `<milestone>` path follows the architecture, see [ADR 0019](decisions/0019-milestone-architecture.md)) |
 | `/architect` | lead | Write or update `docs/architecture/<M>.md` and `overview.md`; run `forge arch validate`; open PR `arch: <M>` (§9.7, [ADR 0019](decisions/0019-milestone-architecture.md)) |
-| `/next` | all | `forge next --json`; summarize the task context; propose an implementation outline; ask the user to confirm before coding |
+| `/next` | all | `forge next --json`; summarize the task context; propose an implementation outline; ask the user to confirm before coding. Offers `--stack` when a dependency is in review. `auto [N]`: see the note below |
 | `/dev` | all | Implement the current task within its zones following specs, ADRs and `rules.md`; small commits; write/extend tests for `done_when`; run checks; `forge propose` for discovered extra work; `forge heartbeat` on long sessions |
 | `/sync` | all | §10 — run, interpret exit codes, resolve per §10.3, `--continue`, escalate when required |
 | `/ship` | all | `forge ship`; summarize the PR; report CI |
@@ -651,6 +671,17 @@ Each prompt must: state its goal; list the exact `forge` calls with `--json`; de
 | `/release` | lead | `forge release`; confirm version; report |
 
 Note: [ADR 0020](decisions/0020-multi-agent-planning.md) makes `/plan <milestone>` and `/architect` multi-agent for large milestones. Above the `planning` thresholds they split the detail work between several subagents running in parallel, and fall back to one session without subagents.
+
+Note: [ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md) gives `/next` an **auto mode**, `/next auto [N]` (N defaults to 5, at most 10). The agent loops without asking the user:
+1. `forge next --stack --dry-run --json` (no claim). If its messages say "you already hold #n", it finishes that task first (`/dev`, self-review, ship) instead of claiming another;
+2. handle `data.restack` entries before claiming: for each, `forge sync --repo <worktree> --json`, then `forge ship --repo <worktree> --json`. If `worktree` is null it runs nothing and lists the entry in the final report ("restack by hand"). A failed restack is reported and skipped, never retried in a loop. It stops after this if the preview exited 3;
+3. `forge next --stack --json`;
+4. load the context and implement it following `/dev`, with no outline confirmation;
+5. self-review the diff against the `/review` checklist (with a reviewer subagent when one is available) and fix the blocking findings. The range is `git diff origin/<stack_base.branch>...HEAD` when `data.stack_base` is set, otherwise `origin/<default>...HEAD`. It never changes files of the dependency below the base;
+6. `forge ship --json`;
+7. repeat until N tasks are shipped or a stop condition is met.
+
+It stops, with a report, on exit 3 (nothing to claim), exit 4 (escalation), exit 1 or 5, or checks that still fail after two fix attempts. In the last case the task stays claimed, so the user can pick it up with `/dev`. It never merges, approves or reclaims, never uses `--any-tier`, and never force-resolves. The final report lists each task with its PR, whether it is stacked, and why the loop ended. The CLI does not loop: the loop is reasoning, and spec §2 keeps the CLI deterministic. Avoiding a permission prompt on every command depends on the coding tool's permission mode, which Forge does not set.
 
 Natural language must also work: `AGENTS.md` maps phrases like "take the next task" or "sync my branch" to the same prompts.
 
@@ -729,7 +760,7 @@ Global options: `--json`, `--agent <id>`, `--repo <path>`, `--verbose`, `--yes`.
 | `forge init [--adapters claude,generic]` | Scaffold project files from templates (refuses to overwrite without `--force`) |
 | `forge setup [--check]` | Machine checks (git ≥ 2.38, gh authenticated, Python, version pin), tool detection, interactive profile creation/update with presets and project recommendations (§6.5), constraint check, git rerere, machine-level adapters, run `setup.commands` |
 | `forge profile show|set|edit` | Inspect or change the machine profile (§6.5); re-renders machine-level adapter files |
-| `forge next [--task X] [--reclaim] [--any-tier] [--no-worktree] [--dry-run]` | Select and claim (§8.1) |
+| `forge next [--task X] [--stack] [--reclaim] [--any-tier] [--no-worktree] [--dry-run]` | Select and claim (§8.1); `--stack` also considers stackable tasks ([ADR 0025](decisions/0025-stacked-claims-and-auto-mode.md)) |
 | `forge task show [X]` | Task context |
 | `forge heartbeat` | Refresh lease |
 | `forge handoff --note-file F` | §8.3 |

@@ -9,7 +9,9 @@ code (``main`` at ``e72cd50``, before Phase 11) running :mod:`support.delegation
 
 The same scenario runs here with the new code and ``delegation: off`` in the project, the
 profile and ``--delegation off``. After removing only the new fields (``delegation`` and
-``architecture`` (ADR 0019) in the task context, ``delegation_override`` in ``current``), the
+``architecture`` (ADR 0019) in the task context, ``delegation_override`` in ``current``,
+``stacked_on`` and ``stack_base`` in ``claimed``, ``stack_base`` in the task context and
+``restack`` (ADR 0025)), the
 full envelopes, including every message, must equal the captured ones. Do not regenerate
 these files from the new code.
 """
@@ -40,12 +42,23 @@ def _strip_new_fields(name: str, envelope: dict[str, Any]) -> dict[str, Any]:
         del data["context"]["delegation"]
         del data["context"]["architecture"]
         del data["current"]["delegation_override"]
+        # ADR 0025: stacked claims and the restack notice (none in this scenario)
+        assert data["claimed"]["stacked_on"] == []
+        assert data["claimed"]["stack_base"] is None
+        assert data["context"]["stack_base"] is None
+        assert data["restack"] == []
+        del data["claimed"]["stacked_on"]
+        del data["claimed"]["stack_base"]
+        del data["context"]["stack_base"]
+        del data["restack"]
     else:
         assert data["delegation"]["mode"] == "off"
         assert data["delegation"]["source"] == "invocation"
         assert data["architecture"] == NO_ARCHITECTURE
+        assert data["stack_base"] is None  # ADR 0025
         del data["delegation"]
         del data["architecture"]
+        del data["stack_base"]
     return envelope
 
 

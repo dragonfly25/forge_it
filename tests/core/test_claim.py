@@ -43,6 +43,7 @@ from forge.core.pending import (
     write_pending,
 )
 from forge.core.refresh import TaskRecord, gather_task_branches
+from forge.core.stack import StackDep, stacked_note
 from forge.core.tasks import (
     BLOCKED_CONFLICT,
     TRAILER_HANDOFF,
@@ -235,6 +236,8 @@ def test_candidate_data() -> None:
         "zones": ["db"],
         "resume": False,
         "reclaim": False,
+        "stacked": False,
+        "stacked_on": [],
     }
 
 
@@ -1690,3 +1693,466 @@ def test_rebased_own_claim_is_still_complete_for_next(git_world: GitWorld) -> No
     assert again.claimed is None
     assert any(f"you already hold #{n}" in text for text in again.info)
     assert len(world.fake.list_comments(n)) == comments  # no post-claim steps re-run
+
+
+# --------------------------------------------------------------- stacked claims (ADR 0025)
+
+
+def _in_review(
+    world: World,
+    user: str,
+    task_id: str,
+    zones: Sequence[str],
+    path: str,
+    *,
+    deps: Sequence[str] = (),
+    parent: str | None = None,
+) -> tuple[int, str, int]:
+    """A task claimed by ``user``, with work pushed and an open PR; (issue, tip, pr)."""
+    n = world.task(task_id, zones, deps=deps)
+    world.push_event(user, n, claim_of(task_id, user), T0 - timedelta(hours=2), parent=parent)
+    tip = world.push_work(user, n, path, T0 - timedelta(hours=1))
+    world.fake.fake_set_user(user)
+    pr = world.fake.create_pull(task_id, f"Closes #{n}", f"task/{n}", "main")
+    return n, tip, pr.number
+
+
+def _parent(world: World, sha: str) -> str:
+    return world.git_world.remote_git.run("rev-parse", f"{sha}^").stdout.strip()
+
+
+def _reasons(out: NextOutcome) -> dict[int, Reason]:
+    return {e.issue: e.reason for e in out.exclusions}
+
+
+def _detail(out: NextOutcome, issue: int) -> str:
+    return next(e.detail for e in out.exclusions if e.issue == issue)
+
+
+def test_stackable_task_is_excluded_without_stack(world: World) -> None:
+    dep, _, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    out = run(world.ctx("alice"))
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert _reasons(out) == {dep: Reason.IN_REVIEW, s: Reason.STACKABLE}
+    detail = _detail(out, s)
+    assert f"M1-T01 (#{dep})" in detail and "--stack" in detail and f"task/{dep}" in detail
+    assert out.to_data()["excluded"] == {"in_review": 1, "stackable": 1}
+    targeted = run(world.ctx("alice"), task="M1-T02")
+    assert targeted.code == ExitCode.NOTHING_AVAILABLE
+    assert targeted.reason is not None and "--stack" in targeted.reason
+    assert world.remote_tip(s) is None
+
+
+def test_stacked_claim_builds_on_the_dependency_tip(world: World) -> None:
+    dep, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    sleeper = Sleeper()
+    ctx = world.ctx("alice", sleep=sleeper)
+    out = run(ctx, stack=True)
+
+    assert out.code == ExitCode.OK
+    claimed = out.claimed
+    assert claimed is not None and claimed.issue == s and not claimed.resumed
+    tip = world.remote_tip(s)
+    assert tip == claimed.claim
+    assert _parent(world, tip) == dep_tip
+    assert world.git_world.remote_git.tree_of(tip) == world.git_world.remote_git.tree_of(dep_tip)
+    # the dependency's live claim (in its history) is not a conflict: no wait, no yield
+    assert sleeper.calls == []
+    assert claimed.base == world.git_world.initial_sha  # merge-base with main
+    assert out.to_data()["claimed"]["stacked_on"] == [{"issue": dep, "id": "M1-T01"}]
+    assert out.to_data()["claimed"]["stack_base"] == {
+        "issue": dep,
+        "id": "M1-T01",
+        "branch": f"task/{dep}",
+    }
+    assert world.fake.get_issue(s).assignees == ("alice",)
+    assert "status:in-progress" in world.fake.get_issue(s).labels
+    found = find_lease(world.fake.list_comments(s))
+    assert found is not None and found.data is not None and found.data.claim == tip
+
+    # claim detection on the stacked branch counts only this task's events
+    world.git("carol").fetch()
+    branches = gather_task_branches(world.git("carol"), "main").branches
+    mine = find_claim(s, branches[s], "M1-T02")
+    assert mine is not None and mine.sha == tip and mine.owner == "alice"
+    assert branches[s].state("M1-T02").last_event is not None
+    theirs = find_claim(dep, branches[dep], "M1-T01")
+    assert theirs is not None and theirs.owner == "bob"
+
+    # a re-run neither claims it again nor offers it
+    again = run(world.ctx("alice"), stack=True)
+    assert again.code == ExitCode.NOTHING_AVAILABLE
+    assert _reasons(again)[s] is Reason.MINE
+    assert world.remote_tip(s) == tip
+
+
+def test_ready_task_is_preferred_to_stacked_work(world: World) -> None:
+    _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])  # wave 1, size S
+    ready = world.task("M1-T03", ["web"], size=Size.M)  # wave 0 but larger
+    later = world.task("M2-T01", ["db"])  # later milestone, still before stacked work
+    dry = run(world.ctx("alice"), stack=True, dry_run=True)
+    assert [c.view.issue for c in dry.candidates] == [ready, later, s]
+    assert [c.stacked for c in dry.candidates] == [False, False, True]
+    data = dry.to_data()["candidates"]
+    assert data[2]["stacked"] is True and data[2]["stacked_on"][0]["id"] == "M1-T01"
+    assert data[0]["stacked"] is False and data[0]["stacked_on"] == []
+    assert world.remote_tip(s) is None
+    out = run(world.ctx("alice"), stack=True)
+    assert out.claimed is not None and out.claimed.issue == ready
+    assert out.claimed.stacked_on == () and out.claimed.stack_base is None
+    assert out.to_data()["claimed"]["stack_base"] is None
+    assert _parent(world, out.claimed.claim) == world.git_world.initial_sha
+
+
+def test_stacked_zone_overlap_ignores_what_is_under_the_base(world: World) -> None:
+    # T01 <- T02 stacked on it, both in review, both in api; T03 depends on T02 only.
+    d1, d1_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    d2, d2_tip, _ = _in_review(
+        world, "carol", "M1-T02", ["api"], "src/api/b.py", deps=["M1-T01"], parent=d1_tip
+    )
+    s = world.task("M1-T03", ["api"], deps=["M1-T02"])
+    out = run(world.ctx("alice"), stack=True, dry_run=True)
+    assert [c.view.issue for c in out.candidates] == [s]
+    assert out.candidates[0].stack is not None and out.candidates[0].stack.tip == d2_tip
+    assert {d1, d2} <= set(_reasons(out))
+
+    # an unrelated holder in an overlapping zone still excludes it
+    other = world.task("M1-T09", ["api-v2"])
+    world.push_event("dave", other, claim_of("M1-T09", "dave"), T0)  # a live claim
+    out = run(world.ctx("alice"), stack=True)
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert _reasons(out)[s] is Reason.ZONE_OVERLAP
+    assert f"#{other}" in _detail(out, s)
+    assert world.remote_tip(s) is None
+
+
+def test_diverged_dependencies_are_blocked(world: World) -> None:
+    _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    _in_review(world, "carol", "M1-T02", ["web"], "src/web/b.js")
+    s = world.task("M1-T03", ["db"], deps=["M1-T01", "M1-T02"])
+    out = run(world.ctx("alice"), stack=True)
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert _reasons(out)[s] is Reason.BLOCKED
+    assert "separate branches" in _detail(out, s)
+    assert world.remote_tip(s) is None
+
+
+def test_dependency_whose_pull_request_was_closed_is_blocked(world: World) -> None:
+    dep, _, pr = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["web"], deps=["M1-T01"])
+    world.fake.fake_close_pull(pr)
+    out = run(world.ctx("alice"), stack=True)
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert _reasons(out)[s] is Reason.BLOCKED
+    assert f"not in review: M1-T01 (#{dep})" in _detail(out, s)
+    # a dependency with no branch at all is not in review either
+    world.task("M1-T05", ["db"])
+    t = world.task("M1-T06", ["docs"], deps=["M1-T05"])
+    out = run(world.ctx("alice"), stack=True, dry_run=True)
+    assert _reasons(out)[t] is Reason.BLOCKED and "not in review" in _detail(out, t)
+
+
+def test_two_users_race_for_the_same_stacked_task(world: World) -> None:
+    _, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["web"], deps=["M1-T01"])
+    alice, carol = world.ctx("alice"), world.ctx("carol")
+    results: dict[str, NextOutcome] = {}
+
+    def carol_claims_first(src: str, dst: str) -> None:
+        alice.git.before_push = None  # type: ignore[attr-defined]
+        results["carol"] = run(carol, stack=True)
+
+    alice.git.before_push = carol_claims_first  # type: ignore[attr-defined]
+    results["alice"] = run(alice, stack=True)
+
+    won, lost = results["carol"], results["alice"]
+    assert won.claimed is not None and won.claimed.issue == s
+    assert lost.claimed is None and lost.code == ExitCode.NOTHING_AVAILABLE
+    assert lost.attempts == 1 and _reasons(lost)[s] is Reason.LOST_RACE
+    assert any("lost the race" in w for w in lost.warnings)
+    tip = world.remote_tip(s)
+    assert tip == won.claimed.claim and _parent(world, tip) == dep_tip
+    assert world.git_world.remote_git.commits(tip)[0].trailers[TRAILER_RUN] != ""
+    assert world.fake.get_issue(s).assignees == ("carol",)
+    assert len(_lease_comments(world, s)) == 1
+    assert not pending_path(world.git("alice"), s).exists()
+
+
+def test_two_users_race_for_stacked_tasks_threads(world: World) -> None:
+    _, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s1 = world.task("M1-T02", ["web"], deps=["M1-T01"])
+    s2 = world.task("M1-T03", ["db"], deps=["M1-T01"])
+    users = ("alice", "carol")
+    ctxs = {u: world.ctx(u) for u in users}
+    barrier = threading.Barrier(len(users))
+    results: dict[str, NextOutcome] = {}
+    errors: list[BaseException] = []
+
+    def once_barrier(git: HookedGit) -> Callable[[str, str], None]:
+        def hook(src: str, dst: str) -> None:
+            git.before_push = None
+            barrier.wait(WAIT)
+
+        return hook
+
+    def attempt(user: str) -> None:
+        try:
+            results[user] = run(ctxs[user], stack=True)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    for u in users:
+        git = ctxs[u].git
+        assert isinstance(git, HookedGit)
+        git.before_push = once_barrier(git)
+    threads = [threading.Thread(target=attempt, args=(u,)) for u in users]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT * 2)
+    assert not errors, errors
+    claimed = {u: r.claimed.issue for u, r in results.items() if r.claimed is not None}
+    assert sorted(claimed.values()) == [s1, s2]  # exactly one winner per task
+    loser = next(r for r in results.values() if r.claimed is not None and r.claimed.issue == s2)
+    assert loser.attempts == 1 and _reasons(loser)[s1] is Reason.LOST_RACE
+    for n in (s1, s2):
+        tip = world.remote_tip(n)
+        assert tip is not None and _parent(world, tip) == dep_tip
+        owner = next(u for u, issue in claimed.items() if issue == n)
+        assert world.fake.get_issue(n).assignees == (owner,)
+
+
+@pytest.mark.parametrize("stacked_first_in_order", [True, False])
+def test_stacked_claim_races_an_unrelated_overlapping_claim(
+    world: World, stacked_first_in_order: bool
+) -> None:
+    """Alice's stacked claim and dave's unrelated claim in an overlapping zone both push, then
+    both verify. The dependency's live claim under alice's branch is not a conflict, dave's
+    is: exactly one claim is kept, the later one in order yields at once (a stacked claim
+    yields by deleting its branch, never by resetting it to the dependency's tip)."""
+    dep, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["web"], "src/web/a.js")
+    if stacked_first_in_order:  # same clock: the claims tie on date, lower issue first
+        s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+        u = world.task("M1-T03", ["api-v2"])
+    else:
+        u = world.task("M1-T02", ["api-v2"])
+        s = world.task("M1-T03", ["api"], deps=["M1-T01"])
+    peers = {"alice": Peer(), "dave": Peer()}
+    sleepers = {
+        "alice": Sleeper(lambda: _wait(peers["dave"].done, "dave done")),
+        "dave": Sleeper(lambda: _wait(peers["alice"].done, "alice done")),
+    }
+    ctxs = {u_: world.ctx(u_, sleep=sleepers[u_]) for u_ in peers}
+    _wire(world.git("alice"), peers["alice"], peers["dave"])
+    _wire(world.git("dave"), peers["dave"], peers["alice"])
+    options: dict[str, dict[str, Any]] = {
+        "alice": {"task": str(s), "stack": True},
+        "dave": {"task": str(u)},
+    }
+    results: dict[str, NextOutcome] = {}
+    errors: list[BaseException] = []
+
+    def go(user: str) -> None:
+        try:
+            results[user] = run(ctxs[user], **options[user])
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            peers[user].done.set()
+
+    threads = [threading.Thread(target=go, args=(user,)) for user in peers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(WAIT * 2)
+    assert not errors, errors
+
+    keeper, yielder = ("alice", "dave") if stacked_first_in_order else ("dave", "alice")
+    kept, lost = results[keeper], results[yielder]
+    assert kept.code == ExitCode.OK and kept.claimed is not None
+    assert len(sleepers[keeper].calls) == 1  # waited once, then saw the other go away
+    assert lost.code == ExitCode.NOTHING_AVAILABLE and lost.claimed is None
+    assert lost.attempts == 1 and "yielded" in (lost.reason or "")
+    assert sleepers[yielder].calls == []  # yielded at once
+    assert world.remote_tip(dep) == dep_tip  # the dependency is never touched
+    if stacked_first_in_order:
+        assert kept.claimed.issue == s
+        assert kept.claimed.stacked_on == (StackDep(dep, "M1-T01"),)
+        tip = world.remote_tip(s)
+        assert tip == kept.claimed.claim and _parent(world, tip) == dep_tip
+        assert world.remote_tip(u) is None
+        assert world.claimed_issues() == {s}  # the dependency's branch ends with work
+    else:
+        assert kept.claimed.issue == u and kept.claimed.stacked_on == ()
+        assert world.remote_tip(s) is None  # deleted, not reset to the dependency's tip
+        assert world.claimed_issues() == {u}
+    loser_issue = u if stacked_first_in_order else s
+    assert world.fake.get_issue(loser_issue).assignees == ()
+    assert find_lease(world.fake.list_comments(loser_issue)) is None
+    assert not pending_path(world.git(yielder), loser_issue).exists()
+
+
+def test_interrupted_stacked_claim_rerun_converges(world: World) -> None:
+    dep, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])  # overlaps the dependency's live claim
+    ctx = world.ctx("alice", pid=101)
+    ctx.github.fail["add_assignees"] = 1  # type: ignore[attr-defined]
+    with pytest.raises(GitHubError):
+        run(ctx, stack=True)
+    tip = world.remote_tip(s)
+    assert tip is not None and _parent(world, tip) == dep_tip
+    assert find_lease(world.fake.list_comments(s)) is None
+
+    sleeper = Sleeper()
+    again = run(world.ctx("alice", pid=102, sleep=sleeper), stack=True)
+    assert again.code == ExitCode.OK
+    assert again.claimed is not None and again.claimed.own and again.claimed.claim == tip
+    assert again.claimed.stacked_on == (StackDep(dep, "M1-T01"),)
+    assert again.claimed.stack_base is not None
+    assert (again.claimed.stack_base.issue, again.claimed.stack_base.tip) == (dep, dep_tip)
+    assert sleeper.calls == []  # the dependency's claim is under mine: no conflict
+    assert world.remote_tip(s) == tip  # no second push
+    assert world.fake.get_issue(s).assignees == ("alice",)
+    assert len(_lease_comments(world, s)) == 1
+    assert not pending_path(world.git("alice"), s).exists()
+
+    third = run(world.ctx("alice"), stack=True)
+    assert third.code == ExitCode.NOTHING_AVAILABLE and _reasons(third)[s] is Reason.MINE
+    # next --task re-runs the post-claim steps idempotently and still reports the stack
+    fourth = run(world.ctx("alice"), task="M1-T02")
+    assert fourth.claimed is not None and fourth.claimed.own
+    assert fourth.to_data()["claimed"]["stacked_on"] == [{"issue": dep, "id": "M1-T01"}]
+    assert len(_lease_comments(world, s)) == 1
+    assert world.remote_tip(s) == tip
+
+
+def test_stacked_claim_without_record_yields_by_deleting_the_branch(world: World) -> None:
+    """The rollback guess (no pending record) never restores the dependency's tip."""
+    _, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["web"], "src/web/a.js")
+    held = world.task("M1-T09", ["api"])
+    run(world.ctx("carol", clock=Clock(T0)), task="M1-T09")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    sha = world.push_event(
+        "alice", s, claim_of("M1-T02", "alice"), T0 + timedelta(minutes=1), parent=dep_tip
+    )
+    out = run(world.ctx("alice", clock=Clock(T0 + timedelta(minutes=2))), task="M1-T02")
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert world.remote_tip(s) is None  # deleted, not reset to the dependency's tip
+    assert world.remote_tip(held) is not None
+    assert sha != dep_tip
+
+
+def test_claim_on_a_hand_pushed_branch_without_record_yields_by_restoring_it(
+    world: World,
+) -> None:
+    """The rollback guess restores a branch that carries no Forge event (pushed by hand):
+    its commits are the only copy of that work, so it is never deleted."""
+    held = world.task("M1-T09", ["api"])
+    run(world.ctx("carol", clock=Clock(T0)), task="M1-T09")
+    mine = world.task("M1-T02", ["api"])
+    world.push_event("alice", mine, {}, T0 - timedelta(hours=2), message="chore: start")
+    hand = world.push_work("alice", mine, "src/api/hand.py", T0 - timedelta(hours=1))
+    sha = world.push_event("alice", mine, claim_of("M1-T02", "alice"), T0 + timedelta(minutes=1))
+    assert _parent(world, sha) == hand
+    assert not pending_path(world.git("alice"), mine).exists()  # no record: the guess
+
+    out = run(world.ctx("alice", clock=Clock(T0 + timedelta(minutes=2))), task="M1-T02")
+
+    assert out.code == ExitCode.NOTHING_AVAILABLE
+    assert "yielded" in (out.reason or "")
+    assert world.remote_tip(mine) == hand  # pushed back, not deleted
+    assert world.claimed_issues() == {held}
+    # a re-run converges: the hand-pushed branch is not a claim, it is excluded by overlap
+    again = run(world.ctx("alice", clock=Clock(T0 + timedelta(minutes=3))), task="M1-T02")
+    assert again.code == ExitCode.NOTHING_AVAILABLE
+    assert world.remote_tip(mine) == hand
+
+
+def test_release_delete_branch_of_a_stacked_claim(world: World) -> None:
+    dep, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["web"], "src/web/a.js")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    run(world.ctx("alice"), stack=True)
+    out = release_claim(world.ctx("alice"), s, delete_branch=True)
+    assert out.deleted and world.remote_tip(s) is None
+    assert out.status is Status.BLOCKED
+    assert world.remote_tip(dep) == dep_tip
+
+
+def test_restack_lists_my_stacked_prs_whose_dependencies_closed(world: World) -> None:
+    dep, _, dep_pr = _in_review(world, "bob", "M1-T01", ["web"], "src/web/a.js")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    run(world.ctx("alice"), stack=True)
+    world.fake.fake_set_user("alice")
+    body = stacked_note(dep, "M1-T01", dep_pr) + f"\nCloses #{s}\n"
+    pr = world.fake.create_pull("M1-T02", body, f"task/{s}", f"task/{dep}", draft=True)
+    # someone else's stacked PR and my unmarked PR are never listed
+    o = world.task("M1-T03", ["db"], deps=["M1-T01"])
+    world.push_event("carol", o, claim_of("M1-T03", "carol"), T0)
+    world.fake.fake_set_user("carol")
+    world.fake.create_pull("M1-T03", body, f"task/{o}", f"task/{dep}", draft=True)
+    plain = world.task("M1-T04", ["docs"])
+    world.push_event("alice", plain, claim_of("M1-T04", "alice"), T0)
+    world.fake.fake_set_user("alice")
+    world.fake.create_pull("M1-T04", f"Closes #{plain}", f"task/{plain}", "main")
+
+    still = run(world.ctx("alice"), dry_run=True)
+    assert still.restack == [] and still.to_data()["restack"] == []
+
+    world.fake.fake_merge_pull(dep_pr)
+    world.fake.update_issue(dep, state="closed")
+    out = run(world.ctx("alice"), dry_run=True)
+    assert out.to_data()["restack"] == [
+        {"issue": s, "id": "M1-T02", "pr": pr.number, "worktree": None}
+    ]
+    assert out.restack[0].message() == (
+        f"#{pr.number} (M1-T02) was stacked; its dependencies are merged: run `forge sync` "
+        f"then `forge ship` in a checkout of task/{s}"
+    )
+    # also on a claim run and on a run with nothing to claim
+    nothing = run(world.ctx("alice"))
+    assert [r.issue for r in nothing.restack] == [s]
+    assert [r.issue for r in run(world.ctx("alice"), task="#999").restack] == [s]
+    # the PR author is compared case-insensitively
+    assert [r.issue for r in run(world.ctx("Alice", clone="alice"), dry_run=True).restack] == [s]
+
+
+def test_handoff_of_a_stacked_task_is_claimable_while_its_dependency_is_in_review(
+    world: World,
+) -> None:
+    dep, dep_tip, _ = _in_review(world, "bob", "M1-T01", ["api"], "src/api/a.py")
+    s = world.task("M1-T02", ["api"], deps=["M1-T01"])
+    first = run(world.ctx("alice"), stack=True)
+    assert first.claimed is not None and first.claimed.issue == s
+    handoff = world.push_event(
+        "alice", s, {TRAILER_HANDOFF: "alice", TRAILER_TASK: "M1-T02"}, T0 + timedelta(minutes=5)
+    )
+
+    # an unrelated live claim in an overlapping zone still excludes it
+    other = world.task("M1-T09", ["api-v2"])
+    unrelated = world.push_event("dave", other, claim_of("M1-T09", "dave"), T0)
+    blocked = run(world.ctx("carol"), dry_run=True)
+    assert _reasons(blocked)[s] is Reason.ZONE_OVERLAP
+    assert f"#{other}" in _detail(blocked, s)
+
+    # once it is released, the dependency's open PR (under the branch) does not count
+    world.push_event(
+        "dave",
+        other,
+        {TRAILER_RELEASE: "dave", TRAILER_TASK: "M1-T09"},
+        T0 + timedelta(minutes=6),
+        parent=unrelated,
+    )
+    sleeper = Sleeper()
+    out = run(world.ctx("carol", clock=Clock(T0 + timedelta(minutes=10)), sleep=sleeper))
+    assert out.code == ExitCode.OK
+    assert out.claimed is not None and out.claimed.issue == s and out.claimed.resumed
+    assert _parent(world, out.claimed.claim) == handoff
+    # a resumed stacked branch reports its stack, computed from the branch as sync does
+    assert out.claimed.stacked_on == (StackDep(dep, "M1-T01"),)
+    assert out.claimed.stack_base is not None and out.claimed.stack_base.issue == dep
+    assert sleeper.calls == []  # the dependency's claim is under mine
+    assert world.fake.get_issue(s).assignees[-1] == "carol"
+    assert world.remote_tip(dep) == dep_tip

@@ -211,6 +211,7 @@ Errors stop the plan (exit 1). Warnings do not.
 | `zone_outside_component` | warning | A task touches a zone outside its component and the zones of the interfaces it implements. |
 | `implementer_not_producer` | warning | A contract task's component is not the interface's `producer`. |
 | `architecture_fields_unchecked` | warning | Mode `optional`, no file, and tasks still set the architecture fields. |
+| `bottleneck` | warning | A task whose dependents, direct and indirect, are at least half of the other tasks of a milestone with 6 tasks or more. Keep it small, review it first or merge it before the team starts, and split it if you can. Developers can meanwhile use `forge next --stack`. |
 
 With mode `optional` and no file, validate prints one info line: `no architecture for <M> (planning.architecture: optional)`.
 

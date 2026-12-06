@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Stacked claims** (ADR 0025): `forge next --stack` claims a `blocked` task when every dependency that is not closed is in review and their branches line up on one line of history. Before, one pull request waiting for review could leave the whole team idle.
+  - The claim commit starts from the **stack base** (the tip of the latest dependency branch), not from the default branch. Zones held by the dependencies being stacked on do not count against the new task. The claim JSON gains `stacked_on` and `stack_base` (`{issue, id, branch}` or null, also in `forge task show --json`).
+  - Without `--stack`, such a task is excluded with the new reason `stackable`, and its detail says how to claim it. A ready task is always preferred to a stacked one.
+  - `forge sync` rebases a stacked task onto the dependency's branch, and, once the dependency has merged (squash, rebase or merge commit), moves only the task's own commits onto the default branch.
+  - `forge ship` opens a stacked task's PR as a draft that targets the dependency's branch, with no reviewers. After the dependencies merge, ship changes the base to the default branch, marks the PR ready and requests reviewers.
+- **Restack notice**: `forge next` adds `data.restack`, the caller's stacked PRs whose dependencies have all merged, with one message each telling the user to run `forge sync` then `forge ship` in that worktree.
+- **`bottleneck` warning** in `forge plan validate`: a task that gates at least half of the other tasks of a milestone of 6 tasks or more. Only the topmost task of a chain of bottlenecks is warned.
+- **`/forge-next auto [N]`**: the next prompt can claim, implement, self-review and ship up to N tasks (default 5, at most 10) in a row, without asking between steps. Each round starts with a dry run, finishes a task it already holds, and restacks merged-dependency PRs before it claims. It reviews only its own commits (`origin/<stack_base.branch>...HEAD` for a stacked task). It uses `--stack`, stops on nothing to claim, escalation, failure or checks that keep failing, and never merges, approves or reclaims. It is meant to run unattended, so the coding tool should run in a permission mode that does not ask before every command. Forge does not set that mode. The FAQ in the project template explains it.
+
+### Changed
+
+- `forge sync` accepts a stale claim of yours when your branch has an open pull request. Such a PR holds the zones and `forge next` never reclaims a task in review. A stale claim without an open PR is still refused.
+- **Prompts and docs**: `next.md` (auto mode, `--stack`, `data.restack`), `ship.md` and `sync.md` describe stacked tasks. The project template `docs/forge/faq.md` gains two questions, `roles.md` and `onboarding.md` a line each.
+
+### Compatibility
+
+- No config or file-format change. Existing projects get the updated prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`. The new docs in `faq.md`, `roles.md` and `onboarding.md` can be copied by hand or taken with `forge init --force` on those files only.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

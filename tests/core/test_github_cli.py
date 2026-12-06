@@ -443,6 +443,48 @@ def test_pull_create_update_reviewers() -> None:
     assert req.body == {"reviewers": ["bob"]}
 
 
+def test_update_pull_sends_the_base() -> None:
+    runner = FakeRunner().add(pull_json(9, base={"ref": "main"}))
+    pr = client(runner).update_pull(9, base="main")
+    (call,) = runner.calls
+    assert call.argv == ["gh", "api", "-X", "PATCH", "repos/acme/shop/pulls/9", "--input", "-"]
+    assert call.body == {"base": "main"}
+    assert pr.base == "main"
+
+
+def test_mark_pull_ready_runs_the_graphql_mutation_with_the_node_id() -> None:
+    draft = pull_json(9, draft=True, node_id="PR_kwDOabc")
+    done = {"data": {"markPullRequestReadyForReview": {"pullRequest": {"number": 9}}}}
+    runner = FakeRunner().add(draft).add(done)
+    pr = client(runner).mark_pull_ready(9)
+    get, mutation = runner.calls
+    assert get.argv == ["gh", "api", "repos/acme/shop/pulls/9"]
+    assert mutation.argv == ["gh", "api", "-X", "POST", "graphql", "--input", "-"]
+    assert "markPullRequestReadyForReview(input: {pullRequestId: $id})" in mutation.body["query"]
+    assert mutation.body["variables"] == {"id": "PR_kwDOabc"}
+    assert (pr.number, pr.draft) == (9, False)
+
+
+def test_mark_pull_ready_skips_a_pull_request_that_is_not_a_draft() -> None:
+    runner = FakeRunner().add(pull_json(9, draft=False, node_id="PR_x"))
+    pr = client(runner).mark_pull_ready(9)
+    assert len(runner.calls) == 1 and not pr.draft
+
+
+def test_mark_pull_ready_reports_graphql_errors() -> None:
+    errors = {"errors": [{"message": "Resource not accessible by integration"}]}
+    runner = FakeRunner().add(pull_json(9, draft=True, node_id="PR_x")).add(errors)
+    with pytest.raises(GitHubError, match="Resource not accessible"):
+        client(runner).mark_pull_ready(9)
+    failing = FakeRunner().add(pull_json(9, draft=True, node_id="PR_x"))
+    failing.add(None, code=1, err="gh: Could not resolve to a node (HTTP 200)")
+    with pytest.raises(GitHubError, match="Could not resolve"):
+        client(failing).mark_pull_ready(9)
+    missing = FakeRunner().add(pull_json(9, draft=True))
+    with pytest.raises(GitHubError, match="node_id"):
+        client(missing).mark_pull_ready(9)
+
+
 def test_reviews_and_files() -> None:
     review = {"id": 5, "user": {"login": "bob"}, "state": "APPROVED", "body": "ok"}
     runner = FakeRunner().add(review).add([[review]]).add([[{"filename": "a.py"}], []])

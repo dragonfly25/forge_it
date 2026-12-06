@@ -965,6 +965,48 @@ def _check_waves(
             )
 
 
+BOTTLENECK_MIN_TASKS = 6
+"""A milestone plan needs at least this many tasks for the ``bottleneck`` warning (ADR 0025)."""
+
+
+def _check_bottlenecks(plan: PlanFile, file: str, issues: _Issues) -> None:
+    """Warn ``bottleneck`` for tasks that gate at least half of the milestone (ADR 0025 §5).
+
+    A task's dependents are the tasks of ``plan`` that depend on it directly or through other
+    tasks of the same plan; cross-milestone dependencies do not count. Only the topmost
+    gating tasks are warned: a gating task that depends (directly or transitively) on another
+    gating task is not, so a linear chain gets one warning, while independent bottlenecks
+    each get theirs. Skipped when the plan has fewer than :data:`BOTTLENECK_MIN_TASKS` tasks
+    or a dependency cycle.
+    """
+    if any(i.code == "dependency_cycle" for i in issues.errors):
+        return
+    ids = list(dict.fromkeys(t.meta.id for t in plan.tasks))
+    if len(ids) < BOTTLENECK_MIN_TASKS:
+        return
+    ancestors = {task_id: _ancestors(plan, task_id) for task_id in ids}
+    dependents: dict[str, int] = dict.fromkeys(ids, 0)
+    for task_id in ids:
+        for ancestor in ancestors[task_id]:
+            dependents[ancestor] += 1
+    others = len(ids) - 1
+    gating = {task_id for task_id in ids if dependents[task_id] * 2 >= others}
+    for task_id in ids:
+        if task_id not in gating or ancestors[task_id] & gating:
+            continue
+        count = dependents[task_id]
+        issues.warn(
+            "bottleneck",
+            f"{task_id} gates {count} of the milestone's {others} other tasks (directly or "
+            "through others); one pull request in review blocks them all",
+            file=file,
+            task=task_id,
+            hint="keep it small and review it first (or have the lead merge it before the "
+            "milestone opens to the team), split it if you can; meanwhile developers can "
+            "build on it with `forge next --stack`",
+        )
+
+
 def _coverage(
     plan: PlanFile, specs: Mapping[str, Spec], order: list[str], issues: _Issues
 ) -> dict[str, tuple[str, ...]]:
@@ -1332,6 +1374,7 @@ def validate_plan(
     _check_tasks(plan, zones, specs, file, issues)
     waves = _check_graph(plan, loaded.declared, _other_plan_ids(root, milestone), file, issues)
     _check_waves(plan, waves, zones, team, file, issues)
+    _check_bottlenecks(plan, file, issues)
     coverage = _coverage(plan, specs, order, issues)
     state = _check_architecture(root, milestone, plan, state, zones, file, issues)
     return result(plan, roadmap, waves, coverage, tuple(order))

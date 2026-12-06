@@ -558,6 +558,162 @@ def test_low_parallelism_skipped_without_team(project: Project) -> None:
     assert project.validate(team=None).warnings == ()
 
 
+# --------------------------------------------------------------------------- bottleneck (ADR 0025)
+
+
+def _fan(total: int, gated: int) -> list[dict[str, Any]]:
+    """``total`` tasks where M1-T01 is depended on directly by the next ``gated`` tasks."""
+    tasks = [task(1, covers=["AC-1", "AC-2", "AC-3"])]
+    for n in range(2, total + 1):
+        tasks.append(task(n, depends_on=["M1-T01"] if n <= gated + 1 else []))
+    return tasks
+
+
+def test_bottleneck_skipped_below_six_tasks(project: Project) -> None:
+    project.plan(_fan(5, 4))
+    assert "bottleneck" not in codes(project.validate().warnings)
+
+
+def test_bottleneck_six_tasks_gating_more_than_half(project: Project) -> None:
+    project.plan(_fan(6, 3))
+    issue = only(project.validate().warnings, "bottleneck")
+    assert issue.task == "M1-T01"
+    assert issue.file == "plans/M1.yml"
+    assert "gates 3 of the milestone's 5 other tasks" in issue.message
+
+
+def test_bottleneck_six_tasks_just_below_half(project: Project) -> None:
+    project.plan(_fan(6, 2))
+    assert "bottleneck" not in codes(project.validate().warnings)
+
+
+def test_bottleneck_exactly_half_warns(project: Project) -> None:
+    project.plan(_fan(7, 3))
+    issue = only(project.validate().warnings, "bottleneck")
+    assert "gates 3 of the milestone's 6 other tasks" in issue.message
+
+
+def test_bottleneck_just_below_exactly_half(project: Project) -> None:
+    project.plan(_fan(7, 2))
+    assert "bottleneck" not in codes(project.validate().warnings)
+
+
+def test_bottleneck_counts_transitive_dependents(project: Project) -> None:
+    # A chain T01 <- T02 <- T03 <- T04, plus independent T05..T07: T01 gates 3 of 6
+    # (only T02 directly), T02 gates 2 of 6, the others fewer.
+    project.plan(
+        [
+            task(1, covers=["AC-1", "AC-2", "AC-3"]),
+            task(2, depends_on=["M1-T01"]),
+            task(3, depends_on=["M1-T02"]),
+            task(4, depends_on=["M1-T03"]),
+            task(5),
+            task(6),
+            task(7),
+        ]
+    )
+    issue = only(project.validate().warnings, "bottleneck")
+    assert issue.task == "M1-T01"
+    assert "gates 3 of the milestone's 6 other tasks" in issue.message
+
+
+def test_bottleneck_diamond_counts_each_dependent_once(project: Project) -> None:
+    # T02 and T03 depend on T01, T04 on both: T01 gates 3 tasks, not 4.
+    project.plan(
+        [
+            task(1, covers=["AC-1", "AC-2", "AC-3"]),
+            task(2, depends_on=["M1-T01"]),
+            task(3, depends_on=["M1-T01"]),
+            task(4, depends_on=["M1-T02", "M1-T03"]),
+            task(5),
+            task(6),
+            task(7),
+            task(8),
+        ]
+    )
+    assert "bottleneck" not in codes(project.validate().warnings)
+
+
+def test_bottleneck_warns_only_the_topmost_gating_task(project: Project) -> None:
+    # T02 gates 4 of 5 too, but it depends on T01, which is warned: one warning
+    project.plan(
+        [
+            task(1, covers=["AC-1", "AC-2", "AC-3"]),
+            task(2, depends_on=["M1-T01"]),
+            *(task(n, depends_on=["M1-T02"]) for n in range(3, 7)),
+        ]
+    )
+    found = [i for i in project.validate().warnings if i.code == "bottleneck"]
+    assert [i.task for i in found] == ["M1-T01"]
+    assert "gates 5 of the milestone's 5 other tasks" in found[0].message
+
+
+def test_bottleneck_linear_chain_warns_once(project: Project) -> None:
+    # T01 <- T02 <- ... <- T08: T01..T04 each gate at least half of the 7 others
+    project.plan(
+        [
+            task(1, covers=["AC-1", "AC-2", "AC-3"]),
+            *(task(n, depends_on=[f"M1-T{n - 1:02d}"]) for n in range(2, 9)),
+        ]
+    )
+    found = [i for i in project.validate().warnings if i.code == "bottleneck"]
+    assert [i.task for i in found] == ["M1-T01"]
+    assert "gates 7 of the milestone's 7 other tasks" in found[0].message
+
+
+def test_bottleneck_independent_bottlenecks_each_warn(project: Project) -> None:
+    # T01 and T02 do not depend on each other; T03..T08 depend on both
+    project.plan(
+        [
+            task(1, covers=["AC-1", "AC-2", "AC-3"]),
+            task(2),
+            *(task(n, depends_on=["M1-T01", "M1-T02"]) for n in range(3, 9)),
+        ]
+    )
+    found = [i for i in project.validate().warnings if i.code == "bottleneck"]
+    assert [i.task for i in found] == ["M1-T01", "M1-T02"]
+    assert all("gates 6 of the milestone's 7 other tasks" in i.message for i in found)
+
+
+def test_bottleneck_ignores_cross_milestone_dependents(project: Project) -> None:
+    project.plan([task(1, covers=["AC-1", "AC-2", "AC-3"]), *(task(n) for n in range(2, 7))])
+    project.plan(
+        [{**task(n, depends_on=["M1-T01"]), "id": f"M2-T{n:02d}"} for n in range(1, 6)],
+        milestone="M2",
+    )
+    assert "bottleneck" not in codes(project.validate().warnings)
+
+
+def test_bottleneck_skipped_with_a_cycle(project: Project) -> None:
+    tasks = _fan(7, 6)
+    tasks[0]["depends_on"] = ["M1-T02"]
+    project.plan(tasks)
+    result = project.validate()
+    assert "dependency_cycle" in codes(result.errors)
+    assert "bottleneck" not in codes(result.warnings)
+
+
+def test_bottleneck_json_shape(project: Project) -> None:
+    project.plan(_fan(6, 5))
+    data = project.validate().to_data()
+    assert data["ok"] is True
+    assert data["warnings"] == [
+        {
+            "level": "warning",
+            "code": "bottleneck",
+            "message": "M1-T01 gates 5 of the milestone's 5 other tasks (directly or through "
+            "others); one pull request in review blocks them all",
+            "file": "plans/M1.yml",
+            "task": "M1-T01",
+            "field": None,
+            "hint": "keep it small and review it first (or have the lead merge it before the "
+            "milestone opens to the team), split it if you can; meanwhile developers can "
+            "build on it with `forge next --stack`",
+        }
+    ]
+    assert data["counts"]["warnings"] == 1
+
+
 # --------------------------------------------------------------------------- roadmap
 
 

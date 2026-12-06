@@ -32,6 +32,16 @@ def next_task(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Print the ordered candidates; push nothing.")
     ] = False,
+    stack: Annotated[
+        bool,
+        typer.Option(
+            "--stack",
+            help=(
+                "Also claim a blocked task whose open dependencies are in review, building on "
+                "their branch (a stacked claim)."
+            ),
+        ),
+    ] = False,
     delegation: Annotated[
         DelegationMode | None,
         typer.Option(
@@ -45,7 +55,9 @@ def next_task(
 ) -> None:
     """Select and claim the next task, create its worktree and print its context."""
     opts = get_options(ctx)
-    options = NextOptions(task=task, reclaim=reclaim, any_tier=any_tier, dry_run=dry_run)
+    options = NextOptions(
+        task=task, reclaim=reclaim, any_tier=any_tier, dry_run=dry_run, stack=stack
+    )
     rendered = _claims.Rendered()
 
     def run() -> Result:

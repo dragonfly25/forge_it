@@ -92,7 +92,7 @@ Day to day, run `/forge-status`. Its Lead section lists what is waiting for you,
    | Publish | `/forge-ship` | `$forge-ship` |
    | Review a teammate | `/forge-review <pr>` | `$forge-review <pr>` |
 
-   Other commands: `/forge-status`, `/forge-handoff`, `/forge-setup`. Natural language also works: say "take the next task" and the agent follows the same prompt.
+   If every open task waits for a pull request in review, `/forge-next --stack` builds on that unmerged work. `/forge-next auto` ships several tasks in a row without confirming each step. Other commands: `/forge-status`, `/forge-handoff`, `/forge-setup`. Natural language also works: say "take the next task" and the agent follows the same prompt.
 4. After the PR is approved and CI is green, merge it.
 
 The agent calls `forge` for you. You can run the commands yourself too, for example `forge status`. Add `--json` for the machine-readable envelope. Details: [guide for developers](docs/guides/developer.md).

@@ -32,6 +32,10 @@ Run `/forge-next`. Forge picks the best available task, using the order: handoff
 
 The agent shows the task context and an implementation outline, then waits. Read it. Reply "go", or tell it what to change. Preview without claiming with `forge next --dry-run`.
 
+If nothing is available because the tasks you need wait for a dependency that is in review, Forge says so and offers `forge next --stack`. It claims a stacked task: your branch starts from the dependency's branch, and your PR is a draft that targets it, with no reviewers. When the dependency merges, `forge next` tells you to run `/forge-sync` and then `/forge-ship`: Forge retargets the PR and marks it ready. If the dependency's review asks for changes, run `/forge-sync` too.
+
+To work through several tasks without confirming each step, run `/forge-next auto` (or `/forge-next auto 3`). The agent claims, implements, reviews its own diff and ships up to 5 tasks by default, 10 at most. It stops on an escalation, a failure or checks that keep failing, and never merges. Run your coding tool in a permission mode that does not ask before each command; Forge does not set it. You still review every PR.
+
 The task lives in its own worktree, `<repo>-worktrees/task-<n>`. Work there.
 
 ## 2. Read the task context

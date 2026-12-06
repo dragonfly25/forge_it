@@ -736,6 +736,46 @@ def test_rebase_conflict_then_abort(git_world: GitWorld) -> None:
     assert bob.current_branch() == "main"
 
 
+def test_rebase_onto_with_upstream_replays_only_the_commits_above_it(git_world: GitWorld) -> None:
+    # dep: two commits on a side branch; mine: one commit on top of dep (a stacked branch).
+    alice = git_world.clone("alice")
+    alice.run("checkout", "--quiet", "-b", "dep")
+    git_world.commit_file(alice, "dep.txt", "dep 1\n", "feat: dep 1")
+    dep_tip = git_world.commit_file(alice, "dep.txt", "dep 2\n", "feat: dep 2")
+    alice.run("checkout", "--quiet", "-b", "mine")
+    git_world.commit_file(alice, "mine.txt", "mine\n", "feat: mine")
+    # dep is squash-merged into main: a plain rebase would replay the dep commits and conflict
+    alice.run("checkout", "--quiet", "main")
+    git_world.commit_file(alice, "dep.txt", "dep 2\n", "feat: dep (squashed)")
+    main = git_world.commit_file(alice, "other.txt", "o\n", "feat: other")
+    alice.run("checkout", "--quiet", "mine")
+
+    result = alice.rebase("main", upstream=dep_tip, keep_empty=True)
+
+    assert result.ok and not alice.rebase_in_progress()
+    assert [c.subject for c in alice.commits("main..HEAD")] == ["feat: mine"]
+    assert alice.merge_base("HEAD", "main") == main
+    assert (alice.cwd / "dep.txt").read_text() == "dep 2\n"
+    assert alice.current_branch() == "mine"
+
+
+def test_rebase_onto_conflict_then_abort_restores_the_branch(git_world: GitWorld) -> None:
+    alice = git_world.clone("alice")
+    alice.run("checkout", "--quiet", "-b", "dep")
+    dep_tip = git_world.commit_file(alice, "dep.txt", "dep\n", "feat: dep")
+    alice.run("checkout", "--quiet", "-b", "mine")
+    before = git_world.commit_file(alice, "README.md", "mine\n", "feat: mine")
+    alice.run("checkout", "--quiet", "main")
+    git_world.commit_file(alice, "README.md", "main\n", "feat: main")
+    alice.run("checkout", "--quiet", "mine")
+
+    result = alice.rebase("main", upstream=dep_tip)
+
+    assert not result.ok and result.conflicts == ["README.md"]
+    alice.rebase_abort()
+    assert alice.rev_parse("HEAD") == before and alice.current_branch() == "mine"
+
+
 def test_rebase_unknown_upstream_raises(git_world: GitWorld) -> None:
     alice = git_world.clone("alice")
     with pytest.raises(GitError):

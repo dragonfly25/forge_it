@@ -24,7 +24,7 @@ from forge.core.github import GitHubClient
 from forge.core.sync import read_sync
 from forge.core.tasks import BLOCKED_CONFLICT
 from support.scenarios import T0, Clock
-from support.sync_world import SyncWorld, status
+from support.sync_world import SyncWorld, stacked_pair, status
 
 if TYPE_CHECKING:
     from conftest import GitWorld
@@ -179,6 +179,30 @@ def test_clean_sync_pushes_with_json_envelope(env: Env) -> None:
     assert data["checks"][0]["name"] == "ok" and data["checks"][0]["exit_code"] == 0
     assert env.sw.remote_tip(issue) == head(env.git())
     assert read_sync(env.repo()) is None
+
+
+def test_stacked_sync_human_and_json_output_and_exit_5(env: Env) -> None:
+    st = stacked_pair(env.sw, dep_user="bob", user="alice", b_zones=("web",))
+    env.sw.commit("alice", "src/web/w.js", "w\n")
+
+    result = env.human("sync")
+
+    assert result.exit_code == 0, result.output
+    tip = env.sw.remote_tip(st.a)
+    assert tip is not None
+    assert f"onto task/{st.a} {tip[:12]}" in result.stdout
+    assert f"stacked on M1-T01 #{st.a}" in result.stdout
+
+    code, out = env.invoke("sync")
+    assert code == 0 and out["data"]["outcome"] == "up_to_date"
+    assert out["data"]["onto_ref"] == f"task/{st.a}" and out["data"]["fork"] == tip
+    assert out["data"]["stacked_on"] == {"issue": st.a, "id": "M1-T01"}
+
+    env.sw.fake.fake_close_pull(st.a_pr)
+    code, out = env.invoke("sync")
+    assert code == 5
+    assert "not in review: M1-T01" in out["messages"][0]["text"]
+    assert "back in review" in out["messages"][0]["hint"]
 
 
 def test_conflict_stops_with_hint_then_continue_pushes(env: Env) -> None:

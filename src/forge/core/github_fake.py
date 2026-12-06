@@ -575,16 +575,49 @@ class FakeGitHub:
         return pr
 
     def update_pull(
-        self, number: int, *, title: str | None = None, body: str | None = None
+        self,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        base: str | None = None,
     ) -> PullRequest:
-        """Update title or body."""
+        """Update title, body or base branch.
+
+        A base change is refused (422) as GitHub refuses it: on a closed pull request, onto
+        its own head branch, or onto a base for which another open pull request from the
+        same head exists. Nothing changes when the call is refused.
+        """
         pr = self._pull(number)
+        if base is not None and base != pr.base:
+            if pr.state != "open":
+                raise GitHubError(
+                    f"cannot change the base branch of closed pull request #{number}", status=422
+                )
+            if base == pr.head:
+                raise GitHubError("head and base must be different branches", status=422)
+            if any(
+                other.number != number
+                for other in self.list_pulls(state="open", head=pr.head, base=base)
+            ):
+                raise GitHubError(
+                    f"a pull request already exists for {pr.head} → {base}", status=422
+                )
         pr = replace(
             pr,
             title=title if title is not None else pr.title,
             body=body if body is not None else pr.body,
+            base=base if base is not None else pr.base,
         )
         self._pulls[number] = pr
+        return pr
+
+    def mark_pull_ready(self, number: int) -> PullRequest:
+        """Clear ``draft``; a pull request that is not a draft is returned unchanged."""
+        pr = self._pull(number)
+        if pr.draft:
+            pr = replace(pr, draft=False)
+            self._pulls[number] = pr
         return pr
 
     def request_reviewers(self, number: int, logins: Sequence[str]) -> None:

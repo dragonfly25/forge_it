@@ -1,7 +1,8 @@
 """GitHub access: data model, the ``GitHubClient`` protocol and the ``gh`` CLI implementation.
 
 Every GitHub call Forge makes goes through :class:`GitHubClient` (ADR 0007). Production code
-uses :class:`GhCliClient`, which shells out to ``gh api`` (REST). Tests use
+uses :class:`GhCliClient`, which shells out to ``gh api`` (REST; GraphQL only where REST has
+no equivalent, :meth:`GhCliClient.mark_pull_ready`). Tests use
 :class:`forge.core.github_fake.FakeGitHub`.
 
 List ordering is part of the contract: issues, pull requests, comments and reviews come in
@@ -23,7 +24,7 @@ import email.utils
 import json
 import re
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
@@ -39,6 +40,12 @@ CiState = Literal["success", "failure", "pending", "none"]
 
 STATE_REASONS: tuple[str, ...] = ("completed", "not_planned", "reopened")
 """Values GitHub accepts for an issue's ``state_reason``."""
+
+_MARK_READY_MUTATION = (
+    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+    "{ pullRequest { number isDraft } } }"
+)
+"""GraphQL mutation behind :meth:`GhCliClient.mark_pull_ready` (REST cannot undraft a PR)."""
 
 MIN_GH_VERSION: tuple[int, int, int] = (2, 48, 0)
 """Oldest ``gh`` release with ``gh api --paginate --slurp``, which :class:`GhCliClient` uses."""
@@ -508,9 +515,19 @@ class GitHubClient(Protocol):
         ...
 
     def update_pull(
-        self, number: int, *, title: str | None = None, body: str | None = None
+        self,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        base: str | None = None,
     ) -> PullRequest:
-        """Update a pull request's title or body."""
+        """Update a pull request's title, body or base branch (``None`` leaves it as is)."""
+        ...
+
+    def mark_pull_ready(self, number: int) -> PullRequest:
+        """Mark a draft pull request ready for review; a pull request that is not a draft is
+        returned unchanged (ADR 0025)."""
         ...
 
     def request_reviewers(self, number: int, logins: Sequence[str]) -> None:
@@ -1177,15 +1194,50 @@ class GhCliClient:
         return _pull_from_json(self._call("POST", self._path("pulls"), payload))
 
     def update_pull(
-        self, number: int, *, title: str | None = None, body: str | None = None
+        self,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        base: str | None = None,
     ) -> PullRequest:
-        """Update a pull request's title or body."""
+        """Update a pull request's title, body or base branch (``PATCH pulls/{number}``)."""
         payload: dict[str, Any] = {}
         if title is not None:
             payload["title"] = title
         if body is not None:
             payload["body"] = body
+        if base is not None:
+            payload["base"] = base
         return _pull_from_json(self._call("PATCH", self._path(f"pulls/{number}"), payload))
+
+    def mark_pull_ready(self, number: int) -> PullRequest:
+        """Mark a draft pull request ready for review.
+
+        REST cannot change the draft state, so this reads the pull request (``GET
+        pulls/{number}``, for its ``node_id``) and runs the GraphQL mutation
+        ``markPullRequestReadyForReview(input: {pullRequestId})``. A pull request that is not
+        a draft is returned as read, without the mutation (idempotent).
+        """
+        data = self._call("GET", self._path(f"pulls/{number}"))
+        pr = _pull_from_json(data)
+        if not pr.draft:
+            return pr
+        node_id = data.get("node_id") if isinstance(data, dict) else None
+        if not node_id:
+            raise GitHubError(f"pull request #{number}: GitHub returned no node_id")
+        response = self._call(
+            "POST",
+            "graphql",
+            {"query": _MARK_READY_MUTATION, "variables": {"id": str(node_id)}},
+        )
+        errors = response.get("errors") if isinstance(response, dict) else None
+        if errors:
+            text = "; ".join(str(e.get("message", e)) for e in errors if isinstance(e, dict))
+            raise GitHubError(
+                f"pull request #{number} could not be marked ready for review: {text or errors}"
+            )
+        return replace(pr, draft=False)
 
     def request_reviewers(self, number: int, logins: Sequence[str]) -> None:
         """Request reviews from users."""

@@ -30,6 +30,7 @@ from forge.core.git import Git
 from forge.core.github import Comment, GitHubClient, Issue
 from forge.core.lease import describe_lease, load_task
 from forge.core.refresh import TaskRecord, parse_records
+from forge.core.stack import NotStackable, StackBase, branch_stack
 from forge.core.tasks import (
     FORGE_TASK_LABEL,
     TASK_ID_RE,
@@ -392,6 +393,8 @@ class TaskContext:
 
     ``lease`` is filled by the caller (claim/lease), and so is ``delegation`` (ADR 0017,
     :func:`forge.core.delegation.delegation_for`); ``None`` means it was not computed.
+    ``stack_base`` is the dependency branch a stacked task builds on (ADR 0025), filled by
+    :func:`gather_task_context`; ``None`` when the task is not stacked.
     """
 
     meta: TaskMetadata
@@ -406,6 +409,7 @@ class TaskContext:
     warnings: list[str] = field(default_factory=list)
     delegation: Delegation | None = None
     architecture: TaskArchitecture = field(default_factory=TaskArchitecture)
+    stack_base: StackBase | None = None
 
     def to_data(self) -> dict[str, Any]:
         """Return the JSON-able ``data`` payload."""
@@ -434,6 +438,7 @@ class TaskContext:
             "lease": self.lease,
             "delegation": None if self.delegation is None else self.delegation.to_data(),
             "architecture": self.architecture.to_data(),
+            "stack_base": None if self.stack_base is None else self.stack_base.to_data(),
             "warnings": list(self.warnings),
         }
 
@@ -624,6 +629,12 @@ def render_context(ctx: TaskContext) -> str:
             out.append(f"- {dep.id}: not found")
         else:
             out.append(f"- {dep.id} #{dep.issue} {dep.title} ({dep.state}, {dep.status})")
+    if ctx.stack_base is not None:
+        base = ctx.stack_base
+        out.append(
+            f"- stacked on {base.task_id} #{base.issue}: review your own work with "
+            f"`git diff origin/{base.branch}...HEAD`"
+        )
     if ctx.lease is not None:
         out += ["", "## Lease", *_render_lease(ctx.lease)]
     if ctx.delegation is not None:
@@ -708,4 +719,48 @@ def gather_task_context(
         zones=zones,
         lease=lease,
     )
+    context.stack_base = _stack_base(
+        github, git, config, record, records, context.warnings, remote=remote
+    )
     return context
+
+
+def _stack_base(
+    github: GitHubClient,
+    git: Git,
+    config: ForgeConfig,
+    record: TaskRecord,
+    records: Sequence[TaskRecord],
+    warnings: list[str],
+    *,
+    remote: str,
+) -> StackBase | None:
+    """The stack base of the task's fetched branch, by the rule sync uses (ADR 0025).
+
+    ``None`` when the task has no branch on ``remote`` or is not stacked
+    (:func:`forge.core.stack.branch_stack`). A stacked branch whose base cannot be computed
+    (a dependency out of review, dependencies on separate branches) is ``None`` with a
+    warning: ``forge sync`` would stop on it.
+    """
+    head = git.rev_parse(f"refs/remotes/{remote}/{TaskMetadata.branch_name(record.issue.number)}")
+    if head is None or not record.meta.depends_on:
+        return None
+    by_id: dict[str, TaskRecord] = {}
+    for rec in records:
+        by_id.setdefault(rec.meta.id, rec)
+    found = branch_stack(
+        git,
+        github,
+        record.meta,
+        head,
+        by_id,
+        default_branch=config.project.default_branch,
+        remote=remote,
+    )
+    if isinstance(found, NotStackable):
+        warnings.append(
+            f"{record.meta.id} is stacked on dependencies that are not closed, but its base "
+            f"cannot be found: {found.detail}"
+        )
+        return None
+    return found

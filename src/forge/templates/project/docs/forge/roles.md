@@ -7,7 +7,7 @@
 A dev takes tasks and delivers them.
 
 - Set up the machine: `/forge-setup`.
-- Claim a task: `/forge-next`.
+- Claim a task: `/forge-next`. To work through several tasks without confirming each step: `/forge-next auto`.
 - Implement it inside its zones: `/forge-dev`.
 - Keep the branch current: `/forge-sync`.
 - Open the pull request: `/forge-ship`.

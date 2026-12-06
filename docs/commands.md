@@ -242,6 +242,7 @@ Select and claim a task (spec §8.1).
 | `--any-tier` | flag | no | - | Include tasks whose tier the agent cannot serve. |
 | `--no-worktree` | flag | no | - | Check the branch out here instead of in a worktree. |
 | `--dry-run` | flag | no | - | Print the ordered candidates; push nothing. |
+| `--stack` | flag | no | - | Also claim a blocked task whose open dependencies are in review, building on their branch (a stacked claim). |
 | `--delegation` | choice | no | - | Delegation mode for this task (saved locally until release or handoff): off, auto or on. Choices: `off`, `auto`, `on`. |
 
 <a id="forge-plan"></a>
@@ -573,7 +574,7 @@ Print the task context: metadata, body, criteria, zones, dependencies, lease, AD
 | `configure` | Fill the project's config, team and zones from the codebase, validate them and open a PR | `[--update]` | lead |
 | `plan` | Turn a project spec into a roadmap, or a milestone's specs into a validated task plan, and open a PR | `roadmap <spec-file> \| <milestone> [--update] [--agent <id>]` | lead |
 | `architect` | Write or update a milestone's architecture and the system overview, validate them and open a PR | `<milestone> [--update]` | lead |
-| `next` | Pick and claim the next available task, then load its context | `[task-id] [--reclaim] [--agent <id>]` | dev |
+| `next` | Pick and claim the next available task, then load its context. With auto, work through several tasks in a row | `[task-id] [--stack] [--reclaim] [--agent <id>] \| auto [N]` | dev |
 | `dev` | Implement the current task inside its zones, with tests, small commits and heartbeats | `[--solo\|--delegate]` | dev |
 | `sync` | Rebase the current task on the default branch, resolve conflicts safely and push | `[--abort]` | dev |
 | `ship` | Sync, run the checks, and open or update the task's pull request | `[--draft]` | dev |

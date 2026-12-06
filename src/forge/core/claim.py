@@ -32,12 +32,13 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from forge import __version__
 from forge.core.config import ForgeConfig, check_cli_version
 from forge.core.errors import ExitCode, ForgeError, PreconditionError
-from forge.core.git import Git, Lease
+from forge.core.git import CommitInfo, Git, Lease
 from forge.core.github import Comment, GitHubClient, Issue, PullRequest
 from forge.core.graph import GraphCycleError, TaskGraph, natural_key
 from forge.core.lease import (
@@ -84,6 +85,16 @@ from forge.core.refresh import (
     gather_task_branches,
     parse_records,
 )
+from forge.core.stack import (
+    NotStackable,
+    StackBase,
+    StackDep,
+    fork_point,
+    is_stacked_branch,
+    remote_task_tips,
+    stack_base,
+    stacked_on,
+)
 from forge.core.tasks import (
     BLOCKED_CONFLICT,
     FORGE_TASK_LABEL,
@@ -107,6 +118,7 @@ from forge.core.tasks import (
 from forge.core.zones import ZonesConfig
 
 _ISSUE_REF_RE = re.compile(r"#?([1-9][0-9]*)")
+_TASK_HEAD_RE = re.compile(r"task/([1-9][0-9]*)")
 
 
 def _utc_now() -> datetime:
@@ -201,6 +213,7 @@ class Reason(StrEnum):
     ZONE_OVERLAP = "zone_overlap"
     LOST_RACE = "lost_race"
     YIELDED = "yielded"
+    STACKABLE = "stackable"
 
 
 @dataclass(frozen=True)
@@ -240,15 +253,30 @@ class TaskView:
 
 @dataclass(frozen=True)
 class Candidate:
-    """A claimable task. ``reclaim`` marks a stale claim taken over (``--reclaim``)."""
+    """A claimable task. ``reclaim`` marks a stale claim taken over (``--reclaim``).
+
+    ``stack`` is set for a stacked candidate (``--stack``, ADR 0025): the dependency branch
+    the claim commit is built on.
+    """
 
     view: TaskView
     reclaim: bool = False
+    stack: StackBase | None = None
 
     @property
     def resume(self) -> bool:
         """True when the claim continues an existing branch (handoff, release, reclaim)."""
         return self.view.branch is not None
+
+    @property
+    def stacked(self) -> bool:
+        """True for a stacked candidate."""
+        return self.stack is not None
+
+    @property
+    def stacked_on(self) -> tuple[StackDep, ...]:
+        """The dependencies in review this candidate is stacked on (empty when not stacked)."""
+        return () if self.stack is None else self.stack.deps
 
     def to_data(self) -> dict[str, Any]:
         """JSON form used by ``--dry-run``."""
@@ -264,6 +292,8 @@ class Candidate:
             "zones": list(meta.zones),
             "resume": self.resume,
             "reclaim": self.reclaim,
+            "stacked": self.stacked,
+            "stacked_on": [d.to_data() for d in self.stacked_on],
         }
 
 
@@ -340,6 +370,10 @@ def _claim_detail(view: TaskView, lease_hours: int) -> str:
     return f"claimed by {who}; the claim becomes stale at {when} unless renewed"
 
 
+def _deps_text(deps: Iterable[StackDep]) -> str:
+    return ", ".join(f"{d.task_id} (#{d.issue})" for d in deps)
+
+
 def _exclusion(
     view: TaskView,
     *,
@@ -352,8 +386,12 @@ def _exclusion(
     tried: Mapping[int, Reason],
     lease_hours: int,
     in_flight: Collection[int] = (),
+    stack: bool = False,
+    stack_info: StackBase | NotStackable | None = None,
+    under_base: Collection[int] = (),
 ) -> tuple[Reason, str] | None:
     meta = view.record.meta
+    stacked: StackBase | None = None
     if view.issue in tried:
         reason = tried[view.issue]
         verb = "lost the race for" if reason is Reason.LOST_RACE else "yielded"
@@ -380,10 +418,14 @@ def _exclusion(
             return Reason.CLAIMED, _claim_detail(view, lease_hours)
         if not reclaim:
             return Reason.STALE_CLAIM, _claim_detail(view, lease_hours)
+    elif view.status is Status.BLOCKED:
+        if isinstance(stack_info, NotStackable):
+            return Reason.BLOCKED, f"a dependency is not closed; {stack_info.detail}"
+        if stack_info is None:
+            return Reason.BLOCKED, "a dependency is not closed"
+        stacked = stack_info
     elif view.status not in (Status.READY, Status.HANDOFF):
         status = "unknown" if view.status is None else view.status.value
-        if view.status is Status.BLOCKED:
-            return Reason.BLOCKED, "a dependency is not closed"
         return Reason.BLOCKED, f"status {status} is not claimable"
     unknown = sorted(z for z in meta.zones if z not in zones.zones)
     if unknown:
@@ -396,11 +438,18 @@ def _exclusion(
     for holder in holders:
         if holder.issue == view.issue:
             continue
+        if holder.issue in under_base:
+            continue  # its changes are already under this task's base or branch (ADR 0025)
         why = zones_overlap(zones, meta.zones, holder.record.meta.zones)
         if why is not None:
             return Reason.ZONE_OVERLAP, (
                 f"zones overlap #{holder.issue} ({holder.task_id}, {_holder_why(holder)}): {why}"
             )
+    if stacked is not None and not stack:
+        return Reason.STACKABLE, (
+            f"its dependencies are in review ({_deps_text(stacked.deps)}); claim it on top of "
+            f"{stacked.branch} with --stack"
+        )
     return None
 
 
@@ -415,6 +464,9 @@ def select_candidates(
     tried: Mapping[int, Reason] | None = None,
     lease_hours: int = 24,
     in_flight: Collection[int] = (),
+    stack: bool = False,
+    stackable: Mapping[int, StackBase | NotStackable] | None = None,
+    under_base: Mapping[int, Collection[int]] | None = None,
 ) -> Selection:
     """Return the ordered candidates and the exclusions among ``views`` (pure).
 
@@ -422,12 +474,21 @@ def select_candidates(
     its zones even after the lease goes stale). ``tried`` maps issues already lost or
     yielded in this run to their reason; they are never retried. ``in_flight`` lists my
     incomplete claims that another run may still be completing (``incomplete_own``).
+
+    Stacked claims (ADR 0025): ``stackable`` maps each ``blocked`` task to its stack base
+    or to why it has none (:func:`forge.core.stack.stack_base`), and ``under_base`` maps a
+    task to the holders that do not count against it for zone overlap: those whose branch
+    tip is an ancestor of its stack base tip or, for a resume whose dependencies are not
+    all closed, of its own branch tip (:func:`stack_views`). A stackable task that passes
+    every other check is excluded as ``stackable`` unless ``stack`` is set; then it is a
+    candidate, ordered after every non-stacked candidate.
     """
     all_views = sorted(views, key=lambda v: v.issue)
     holders = [v for v in all_views if v.live or v.has_open_pr]
     candidates: list[Candidate] = []
     exclusions: list[Exclusion] = []
     for view in all_views:
+        info = (stackable or {}).get(view.issue) if view.status is Status.BLOCKED else None
         excluded = _exclusion(
             view,
             zones=zones,
@@ -439,12 +500,16 @@ def select_candidates(
             tried=tried or {},
             lease_hours=lease_hours,
             in_flight=in_flight,
+            stack=stack,
+            stack_info=info,
+            under_base=(under_base or {}).get(view.issue, ()),
         )
         if excluded is not None:
             exclusions.append(Exclusion(view.issue, view.task_id, *excluded))
             continue
-        candidates.append(Candidate(view, reclaim=view.status is Status.IN_PROGRESS))
-    candidates.sort(key=lambda c: order_key(c.view))
+        base = info if isinstance(info, StackBase) and view.status is Status.BLOCKED else None
+        candidates.append(Candidate(view, reclaim=view.status is Status.IN_PROGRESS, stack=base))
+    candidates.sort(key=lambda c: (c.stacked, order_key(c.view)))
     return Selection(tuple(candidates), tuple(exclusions))
 
 
@@ -719,6 +784,8 @@ class Claimed:
     reclaimed: bool = False
     own: bool = False
     previous_claimant: str | None = None
+    stacked_on: tuple[StackDep, ...] = ()
+    stack_base: StackBase | None = None
 
     @property
     def issue(self) -> int:
@@ -731,7 +798,9 @@ class Claimed:
         return self.record.meta.id
 
     def to_data(self) -> dict[str, Any]:
-        """JSON form."""
+        """JSON form. ``stacked_on`` lists the open dependencies a stacked claim builds on,
+        ``stack_base`` the dependency branch it builds on (``{issue, id, branch}``, or
+        ``None``): the agent diffs from ``origin/<branch>`` to review its own work."""
         return {
             "issue": self.issue,
             "id": self.task_id,
@@ -745,7 +814,44 @@ class Claimed:
             "reclaimed": self.reclaimed,
             "own": self.own,
             "previous_claimant": self.previous_claimant,
+            "stacked_on": [d.to_data() for d in self.stacked_on],
+            "stack_base": None if self.stack_base is None else self.stack_base.to_data(),
         }
+
+
+@dataclass(frozen=True)
+class Restack:
+    """My open stacked pull request whose dependencies are all closed now (ADR 0025 §4).
+
+    ``worktree`` is the local checkout of its branch when known; the core leaves it
+    ``None`` and the command layer fills it in.
+    """
+
+    issue: int
+    task_id: str
+    pr: int
+    worktree: Path | None = None
+
+    def to_data(self) -> dict[str, Any]:
+        """JSON form."""
+        return {
+            "issue": self.issue,
+            "id": self.task_id,
+            "pr": self.pr,
+            "worktree": None if self.worktree is None else str(self.worktree),
+        }
+
+    def message(self) -> str:
+        """The info message telling the user what to run."""
+        where = (
+            str(self.worktree)
+            if self.worktree is not None
+            else f"a checkout of {TaskMetadata.branch_name(self.issue)}"
+        )
+        return (
+            f"#{self.pr} ({self.task_id}) was stacked; its dependencies are merged: run "
+            f"`forge sync` then `forge ship` in {where}"
+        )
 
 
 @dataclass
@@ -762,6 +868,7 @@ class NextOutcome:
     attempts: int = 0
     dry_run: bool = False
     resume_own: list[int] = field(default_factory=list)
+    restack: list[Restack] = field(default_factory=list)
 
     def excluded_counts(self) -> dict[str, int]:
         """Number of excluded tasks per reason."""
@@ -779,17 +886,22 @@ class NextOutcome:
             "attempts": self.attempts,
             "reason": self.reason,
             "warnings": list(self.warnings),
+            "restack": [r.to_data() for r in self.restack],
         }
 
 
 @dataclass(frozen=True)
 class NextOptions:
-    """Options of ``forge next`` (``reclaim`` alone is ``forge reclaim <n>`` with ``task``)."""
+    """Options of ``forge next`` (``reclaim`` alone is ``forge reclaim <n>`` with ``task``).
+
+    ``stack`` makes stackable tasks candidates (``--stack``, ADR 0025).
+    """
 
     task: str | None = None
     reclaim: bool = False
     any_tier: bool = False
     dry_run: bool = False
+    stack: bool = False
 
 
 # --------------------------------------------------------------------------- claim + verify
@@ -841,6 +953,9 @@ def _push_claim(
 ) -> _Pushed | _Lost:
     """Create and push the claim commit; :class:`_Lost` when it lost the race.
 
+    The parent is the branch tip for a resume, the stack base tip for a new stacked claim
+    and ``default_sha`` otherwise.
+
     The claim commit carries this run's ``Forge-Run`` id, so it differs from the commit of
     any other run, even one under the same identity, on the same parent and in the same
     second: a push can never "win" with another run's identical commit.
@@ -855,7 +970,12 @@ def _push_claim(
     name = TaskMetadata.branch_name(view.issue)
     ref = f"refs/heads/{name}"
     tip = None if view.branch is None else view.branch.tip
-    parent = tip if tip is not None else default_sha
+    if tip is not None:
+        parent = tip  # a resume keeps its branch
+    elif candidate.stack is not None:
+        parent = candidate.stack.tip  # a stacked claim builds on its stack base (ADR 0025)
+    else:
+        parent = default_sha
     sha = ctx.git.commit_tree(
         ctx.git.tree_of(parent),
         [parent],
@@ -953,8 +1073,15 @@ def _live_conflicts(
     branches: Mapping[int, TaskBranch],
     index: _Index,
     leases: Leases,
+    claim_sha: str,
 ) -> list[ClaimInfo]:
-    """Live claims of other open tasks whose zones overlap ``record``'s."""
+    """Live claims of other open tasks whose zones overlap ``record``'s.
+
+    A claim whose commit is already in the history of my claim ``claim_sha`` is not a
+    conflict: my claim is stacked on that task's branch (ADR 0025), so its changes are under
+    mine. A claim made on the default branch never has another task's claim commit in its
+    history unless that commit reached the default branch.
+    """
     now = ctx.now()
     conflicts: list[ClaimInfo] = []
     for number, branch in sorted(branches.items()):
@@ -967,6 +1094,8 @@ def _live_conflicts(
         if claim is None:
             continue
         if zones_overlap(ctx.zones, record.meta.zones, other.meta.zones) is None:
+            continue
+        if ctx.git.is_ancestor(claim.sha, claim_sha):
             continue
         _, stale = _assess(ctx, claim, leases, now, exact=False)
         if not stale:
@@ -1003,7 +1132,7 @@ def _verify(
     still live after the last poll.
     """
     mine = (ctx.git.commit_date(claim_sha), record.issue.number)
-    conflicts = _live_conflicts(ctx, record, _fetch_branches(ctx), index, leases)
+    conflicts = _live_conflicts(ctx, record, _fetch_branches(ctx), index, leases, claim_sha)
     for other in sorted(conflicts, key=lambda c: c.order_key):
         if other.order_key < mine:
             return other
@@ -1146,6 +1275,7 @@ def _post_claim(
     resumed: bool,
     own: bool,
     recorded: bool = False,
+    stack: _ClaimStack | None = None,
 ) -> Claimed:
     """Assign, label, reclaim comment, lease comment (ADR 0009 post-claim steps 1-4).
 
@@ -1222,6 +1352,8 @@ def _post_claim(
         reclaimed=previous is not None,
         own=own,
         previous_claimant=None if previous is None else previous.owner,
+        stacked_on=() if stack is None else stack.deps,
+        stack_base=None if stack is None else stack.base,
     )
 
 
@@ -1234,19 +1366,38 @@ def _own_rollback(ctx: ClaimContext, view: TaskView) -> str | None:
     A guess from git history, used only when no pending record says (:func:`_rollback_target`).
     It can be wrong when the task's events reached the default branch through a
     fast-forward or rebase merge before a new claim. The previous tip is the claim commit's
-    first parent. A new claim was made on the default
-    branch tip, so a parent that is not on the task branch is a previous tip only when its
-    history carries a Forge event of this task (a resumed branch already merged into the
-    default branch); otherwise the claim created the branch.
+    first parent.
+
+    - A parent on the task branch (above the merge base with the default branch) is the
+      previous tip, unless the branch below the claim carries no Forge event of this task
+      but carries another task's: the parent is then a dependency's tip a stacked claim was
+      built on (ADR 0025), and the claim created the branch. A branch with no Forge event
+      at all (pushed by hand, then claimed) is restored, never deleted.
+    - A parent off the task branch (the default branch tip) is a previous tip only when its
+      history carries a Forge event of this task (a resumed branch already merged into the
+      default branch); otherwise the claim created the branch.
     """
     claim, branch = view.claim, view.branch
     assert claim is not None and branch is not None
     parent = ctx.git.rev_parse(f"{claim.sha}^")
     if parent is None:  # pragma: no cover - a claim commit always has a parent
         return None
-    if any(c.sha == parent for c in branch.commits):
-        return parent
+    older = branch.commits[claim.index + 1 :]
+    if any(c.sha == parent for c in older):
+        if event_commit_index(older, view.task_id) is not None:
+            return parent
+        return None if _other_task_event(older, view.task_id) else parent
     return parent if _has_task_event(ctx.git, parent, view.task_id) else None
+
+
+def _other_task_event(commits: Iterable[CommitInfo], task_id: str) -> bool:
+    """True when one of ``commits`` carries a Forge event of a task other than ``task_id``."""
+    for commit in commits:
+        if last_event_from_trailers([commit.trailers]) is None:
+            continue
+        if last_event_from_trailers([commit.trailers], task_id=task_id) is None:
+            return True
+    return False
 
 
 def _has_task_event(git: Git, ref: str, task_id: str) -> bool:
@@ -1292,6 +1443,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
     warnings: list[str] = []
     leases = Leases(ctx.github)
     gh = read_github_state(ctx.github, warnings)
+    restack = restack_notices(gh, login)
 
     target: int | None = None
     if opts.task is not None:
@@ -1301,6 +1453,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
                 ExitCode.NOTHING_AVAILABLE,
                 reason=f"{opts.task}: no open Forge task matches",
                 warnings=_dedupe(warnings),
+                restack=restack,
             )
     # For a targeted task the exact lease matters (the message says when a claim goes stale).
     exact = [] if target is None else [target]
@@ -1320,7 +1473,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
 
     own = sorted((v for v in snap.views.values() if _mine(v)), key=lambda v: v.issue)
     incomplete = _incomplete(snap)
-    outcome = NextOutcome(ExitCode.OK, dry_run=opts.dry_run)
+    outcome = NextOutcome(ExitCode.OK, dry_run=opts.dry_run, restack=restack)
     outcome.info = [f"you already hold #{v.issue} ({v.task_id})" for v in own if _complete(v)]
     index = _Index(ctx.github, gh.records)
     run_id = ctx.run_id()
@@ -1355,6 +1508,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
                     )
                     is not None,
                     own=True,
+                    stack=_claim_stack(ctx, gh, view.record, view.claim.sha),
                 )
             finally:
                 remove_pending(ctx.git, target, view.claim.sha, timeout=ctx.lock_timeout)
@@ -1366,7 +1520,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
         queue = [n for n in sorted(incomplete) if _abandoned(ctx, snap.views[n])]
 
     if opts.dry_run:
-        selection = _select(ctx, snap, leases, login, opts, {}, incomplete - set(queue))
+        selection = _select(ctx, gh, snap, leases, login, opts, {}, incomplete - set(queue))
         outcome.resume_own = queue
         outcome.candidates = _targeted(selection.candidates, target)
         outcome.exclusions = list(selection.exclusions)
@@ -1380,6 +1534,7 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
     while True:
         record: TaskRecord
         pushed: _Pushed
+        stacked: _ClaimStack | None
         work_follows = False
         if queue:
             view = snap.views[queue.pop(0)]
@@ -1397,8 +1552,9 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
             pushed = taken
             own_claim = True
             work_follows = view.claim.tip != view.claim.sha
+            stacked = _claim_stack(ctx, gh, record, pushed.sha)
         else:
-            selection = _select(ctx, snap, leases, login, opts, tried, _incomplete(snap))
+            selection = _select(ctx, gh, snap, leases, login, opts, tried, _incomplete(snap))
             outcome.exclusions = list(selection.exclusions)
             candidates = _targeted(selection.candidates, target)
             if not candidates:
@@ -1415,6 +1571,12 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
             candidate = candidates[0]
             record = candidate.view.record
             own_claim = False
+            # a stacked candidate knows its base; any other is computed once the claim is kept
+            stacked = (
+                None
+                if candidate.stack is None
+                else _ClaimStack(candidate.stacked_on, candidate.stack)
+            )
             maybe = _push_claim(ctx, login, candidate, snap.default_sha, run_id)
             if isinstance(maybe, _Lost):
                 outcome.attempts += 1
@@ -1436,6 +1598,9 @@ def claim_next(ctx: ClaimContext, options: NextOptions | None = None) -> NextOut
                     resumed=pushed.rollback is not None,
                     own=own_claim,
                     recorded=True,
+                    stack=stacked
+                    if stacked is not None
+                    else _claim_stack(ctx, gh, record, pushed.sha),
                 )
             except PreconditionError:
                 # the claim is no longer mine
@@ -1488,6 +1653,7 @@ def _abandoned(ctx: ClaimContext, view: TaskView) -> bool:
 
 def _select(
     ctx: ClaimContext,
+    gh: GitHubState,
     snap: TaskSnapshot,
     leases: Leases,
     login: str,
@@ -1495,6 +1661,7 @@ def _select(
     tried: Mapping[int, Reason],
     in_flight: Collection[int],
 ) -> Selection:
+    stackable, under_base = stack_views(ctx.git, gh, snap)
     selection = select_candidates(
         snap.views.values(),
         zones=ctx.zones,
@@ -1505,8 +1672,151 @@ def _select(
         tried=tried,
         lease_hours=ctx.config.lease_hours,
         in_flight=in_flight,
+        stack=opts.stack,
+        stackable=stackable,
+        under_base=under_base,
     )
     return replace(selection, exclusions=_exact_details(ctx, snap, leases, selection.exclusions))
+
+
+# --------------------------------------------------------------------------- stacked claims
+
+
+def records_by_id(records: Iterable[TaskRecord]) -> dict[str, TaskRecord]:
+    """Task records by id; on a duplicate id the lowest issue number wins (as in
+    :func:`read_github_state`)."""
+    found: dict[str, TaskRecord] = {}
+    for rec in sorted(records, key=lambda r: r.issue.number):
+        found.setdefault(rec.meta.id, rec)
+    return found
+
+
+def stack_views(
+    git: Git, gh: GitHubState, snap: TaskSnapshot
+) -> tuple[dict[int, StackBase | NotStackable], dict[int, frozenset[int]]]:
+    """Stack information of the open tasks of active milestones (ADR 0025).
+
+    Returns two mappings by issue number, inputs of the pure :func:`select_candidates`:
+
+    - each blocked task's :class:`StackBase`, or :class:`NotStackable` with the reason;
+    - the zone holders (live claim or open pull request) that do not count against a
+      task: for a stackable task, those whose fetched branch tip is an ancestor of (or
+      equal to) the stack base tip; for a task with a branch (a resume: handoff, release,
+      reclaim) whose dependencies are not all closed, those whose tip is an ancestor of the
+      task's own branch tip. A task that is both gets the union.
+
+    Branch tips come from the snapshot (fetched ``origin/task/<n>``); ancestry answers are
+    cached for the call.
+    """
+    by_id = records_by_id(gh.records)
+    tips = {n: v.branch.tip for n, v in snap.views.items() if v.branch is not None}
+    known: dict[tuple[str, str], bool] = {}
+
+    def is_ancestor(a: str, b: str) -> bool:
+        if (a, b) not in known:
+            known[(a, b)] = a == b or git.is_ancestor(a, b)
+        return known[(a, b)]
+
+    holders = [v for v in snap.views.values() if (v.live or v.has_open_pr) and v.branch]
+
+    def below(view: TaskView, tip: str) -> set[int]:
+        return {
+            h.issue
+            for h in holders
+            if h.issue != view.issue and h.branch is not None and is_ancestor(h.branch.tip, tip)
+        }
+
+    stackable: dict[int, StackBase | NotStackable] = {}
+    under: dict[int, frozenset[int]] = {}
+    for view in snap.views.values():
+        if not view.milestone_active:
+            continue
+        skipped: set[int] = set()
+        if view.status is Status.BLOCKED:
+            info = stack_base(
+                view.record.meta,
+                records_by_id=by_id,
+                open_heads=gh.open_heads,
+                tips=tips,
+                is_ancestor=is_ancestor,
+            )
+            if info is not None:
+                stackable[view.issue] = info
+            if isinstance(info, StackBase):
+                skipped |= below(view, info.tip)
+        deps_open = not all(gh.deps_closed.get(d, False) for d in view.record.meta.depends_on)
+        if view.branch is not None and deps_open:
+            skipped |= below(view, view.branch.tip)
+        if skipped:
+            under[view.issue] = frozenset(skipped)
+    return stackable, under
+
+
+@dataclass(frozen=True)
+class _ClaimStack:
+    """What a pushed claim is stacked on: the open dependencies (empty when not stacked)
+    and the stack base (``None`` when not stacked, or when it cannot be computed any more:
+    a dependency out of review, dependencies on separate branches)."""
+
+    deps: tuple[StackDep, ...] = ()
+    base: StackBase | None = None
+
+
+def _claim_stack(
+    ctx: ClaimContext, gh: GitHubState, record: TaskRecord, claim_sha: str
+) -> _ClaimStack:
+    """The stack of a claim already pushed, by the rule sync uses (ADR 0025).
+
+    The claim is stacked when its branch is built on another branch's commits
+    (:func:`forge.core.stack.is_stacked_branch`: the fork point is not on the default branch)
+    while a dependency is still open. The base is then :func:`forge.core.stack.stack_base`
+    over the open pull requests and the fetched task branches. Used for every claim that does
+    not come from a stacked candidate (an interrupted claim taken over, ``next --task`` on
+    my claim, a resume of a stacked branch).
+    """
+    by_id = records_by_id(gh.records)
+    known = tuple(d for d in record.meta.depends_on if d in by_id)
+    deps = tuple(
+        sorted(
+            {StackDep(by_id[d].issue.number, d) for d in known if by_id[d].issue.state != "closed"},
+            key=lambda d: d.issue,
+        )
+    )
+    if not deps:
+        return _ClaimStack()
+    default_ref = f"refs/remotes/{ctx.remote}/{ctx.config.project.default_branch}"
+    if not is_stacked_branch(ctx.git, default_ref, claim_sha, record.meta.id):
+        return _ClaimStack()
+    info = stack_base(
+        replace(record.meta, depends_on=known),
+        records_by_id=by_id,
+        open_heads=gh.open_heads,
+        tips=remote_task_tips(ctx.git, ctx.remote),
+        is_ancestor=ctx.git.is_ancestor,
+    )
+    return _ClaimStack(deps, info if isinstance(info, StackBase) else None)
+
+
+def restack_notices(gh: GitHubState, login: str) -> list[Restack]:
+    """My open stacked pull requests whose task's dependencies are all closed now (ADR 0025 §4).
+
+    A pull request qualifies when its author is ``login`` (case-insensitively), its head is
+    ``task/<n>`` of an open task, its body carries the stacked marker
+    (:func:`forge.core.stack.stacked_on`) and every ``depends_on`` of that task is closed.
+    Sorted by issue number; ``worktree`` is left ``None``.
+    """
+    open_records = {r.issue.number: r for r in gh.records if r.issue.state == "open"}
+    found: list[Restack] = []
+    for pr in gh.pulls:
+        if pr.author.casefold() != login.casefold() or stacked_on(pr.body) is None:
+            continue
+        match = _TASK_HEAD_RE.fullmatch(pr.head)
+        record = None if match is None else open_records.get(int(match.group(1)))
+        if record is None:
+            continue
+        if all(gh.deps_closed.get(dep, False) for dep in record.meta.depends_on):
+            found.append(Restack(record.issue.number, record.meta.id, pr.number))
+    return sorted(found, key=lambda r: (r.issue, r.pr))
 
 
 def _exact_details(
@@ -1600,9 +1910,14 @@ def _release_marker(claim_sha: str) -> str:
     return f"<!-- forge:release {claim_sha} -->"
 
 
-def _non_event_commits(git: Git, default_ref: str, tip: str) -> list[str]:
-    """Commits since the merge-base that are not empty Forge event commits."""
-    base = git.merge_base(default_ref, tip)
+def _non_event_commits(git: Git, default_ref: str, tip: str, task_id: str) -> list[str]:
+    """Commits of the task that are not empty Forge event commits.
+
+    The task's commits start at its fork point (:func:`forge.core.stack.fork_point`): the
+    merge-base with the default branch, or for a stacked task the dependency tip it was
+    claimed on, whose commits belong to the dependency (ADR 0025).
+    """
+    base = fork_point(git, default_ref, tip, task_id)
     blockers: list[str] = []
     for commit in git.commits(f"{base}..{tip}"):
         event = last_event_from_trailers([commit.trailers])
@@ -1701,7 +2016,7 @@ def release_claim(
                 "published by the release"
             )
         if delete_branch:
-            blockers = _non_event_commits(ctx.git, default_ref, tip)
+            blockers = _non_event_commits(ctx.git, default_ref, tip, task_id)
             if blockers:
                 warnings.append(
                     f"{name} kept: {len(blockers)} commit(s) since the merge-base are not "

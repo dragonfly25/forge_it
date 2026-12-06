@@ -17,6 +17,45 @@ What to do:
 
 You can also escalate by hand: `forge escalate --reason "<what and why>"`.
 
+## Everything is blocked by one PR in review. What can we do?
+
+A task is `blocked` while any task it depends on is not closed. If an early task (often the repository scaffolding) waits for a reviewer, every task behind it waits too, and `/forge-next` finds nothing to claim.
+
+The code of that early task already exists on its branch, `task/<n>`. You can build on it. When `/forge-next` finds nothing to claim but sees tasks that could be stacked, it tells you which dependencies are in review. Say yes, or ask for it up front:
+
+```bash
+forge next --stack
+```
+
+This claims a **stacked** task:
+- Forge starts your branch from the branch of the dependency in review, not from the default branch.
+- Your pull request is a draft that targets the dependency's branch. It has no reviewers yet, and its body says it is stacked.
+- A task that is ready is always preferred. Stacked tasks come last.
+- It works when every dependency still open is in review and their branches line up on one line of history. If they sit on separate branches, the task cannot be stacked: wait for a merge.
+
+After the dependency merges, `/forge-next` shows a notice for each of your stacked PRs. Run `/forge-sync` and then `/forge-ship` in that worktree. Forge moves your own commits onto the default branch, retargets the PR, marks it ready and requests reviewers. If the dependency's review asks for changes, run `/forge-sync` too: your branch follows the dependency's branch until it merges.
+
+Stacking is a choice, not the default, because a review of the dependency can change the code you built on. Stacked chains can grow deep. Each layer is reviewed only after the layer below it has merged.
+
+For the lead: `forge plan validate` warns `bottleneck` when one task gates at least half of the other tasks of a milestone (milestones of 6 tasks or more). Keep that task small, review it first, split it if you can, or merge it yourself before you open the milestone to the team.
+
+## How do I run several tasks without confirming each step?
+
+Use auto mode:
+
+```text
+/forge-next auto
+/forge-next auto 3
+```
+
+The agent claims a task, implements it, reviews its own diff against the review checklist, fixes the blocking findings and ships it. Then it takes the next one. It does this for 5 tasks by default, and for at most 10. It uses `forge next --stack`, so it keeps working while a dependency is in review. It does not ask you between tasks.
+
+It stops when the count is reached, when nothing is left to claim, when a conflict needs a person (escalation), on a failure, or when checks still fail after two fix attempts. A task it could not finish stays claimed, and you can continue it with `/forge-dev`. At the end it gives you a table: each task, its PR, whether it is stacked, and why the loop ended.
+
+Merging stays with people. Auto mode never merges, approves, reclaims a task or forces a conflict resolution. You still review every PR it opens.
+
+It is meant to run unattended. For that, run your coding tool in a permission mode that does not ask before every command. You choose the mode, and Forge does not change it. Pick one you trust for this repository. Read your tool's documentation for the available modes.
+
 ## I ran out of tokens in the middle of a task.
 
 Run `/forge-handoff` before the session ends, if you can. The agent writes a note (done, remaining, decisions, gotchas, next step, how to verify). Forge commits your work in progress, pushes it, posts the note on the issue and frees the task.
