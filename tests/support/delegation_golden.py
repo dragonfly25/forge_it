@@ -28,7 +28,7 @@ from support.paths import replace_paths
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 
 CONFIG = """\
-forge_version: ">=0.3,<0.4"
+forge_version: ">=0.4,<0.5"
 project:
   name: shop
   default_branch: main

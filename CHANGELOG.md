@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
 ### Added
 
 - **Stacked claims** (ADR 0025): `forge next --stack` claims a `blocked` task when every dependency that is not closed is in review and their branches line up on one line of history. Before, one pull request waiting for review could leave the whole team idle.
@@ -24,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Compatibility
 
-- No config or file-format change. Existing projects get the updated prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`. The new docs in `faq.md`, `roles.md` and `onboarding.md` can be copied by hand or taken with `forge init --force` on those files only.
+- No config or file-format change. Existing projects get the updated prompts by running `forge init` again (it never overwrites a changed file without `--force`), then `forge adapters generate`. The new docs in `faq.md`, `roles.md` and `onboarding.md` can be copied by hand or taken with `forge init --force` on those files only. The prompts call `forge next --stack`, which 0.3.x does not know, so a project that takes the new prompts raises `forge_version` to `">=0.4,<0.5"` and the workflows' install ref to `v0.4.0` in the same PR.
 
 ## [0.3.0] - 2026-12-04
 
